@@ -1,94 +1,59 @@
+"""Shows the files of one folder. Nothing is ever changed, and nothing outside of it can be opened."""
+from __future__ import annotations
+
 import os
-import datetime
-from typing import List, Dict, Any, Optional
-from app.core.config import settings
+import stat
+from pathlib import Path
 
-class SafeFileService:
-    def __init__(self, root_dir: Optional[str] = None):
-        self.root_dir = os.path.abspath(root_dir or settings.ALLOWED_ROOT_PATH)
+MOST = 2000
+PREVIEW = 100_000
 
-    def _resolve_path(self, relative_path: str) -> str:
-        # Strip leading slashes to prevent absolute traversal
-        clean_rel = relative_path.lstrip("/\\")
-        target = os.path.abspath(os.path.join(self.root_dir, clean_rel))
-        # Ensure target is within root_dir
-        common = os.path.commonpath([self.root_dir, target])
-        if common != self.root_dir:
-            raise PermissionError("Access denied: Path is outside permitted directory boundaries")
+
+class Files:
+    def __init__(self, root: Path):
+        self.root = Path(os.path.realpath(root))
+
+    def find(self, path: str) -> Path:
+        """The real place, after following every link. That is what has to be inside."""
+        if "\0" in path:
+            raise FileNotFoundError(path)
+        target = Path(os.path.realpath(self.root / path.lstrip("/\\")))
+        if target != self.root and self.root not in target.parents:
+            raise PermissionError(path)
         return target
 
-    def list_directory(self, rel_path: str = "") -> Dict[str, Any]:
-        target = self._resolve_path(rel_path)
-        if not os.path.exists(target):
-            raise FileNotFoundError("Directory not found")
-        if not os.path.isdir(target):
-            raise ValueError("Target is not a directory")
+    def _name(self, target: Path) -> str:
+        name = target.relative_to(self.root).as_posix()
+        return "" if name == "." else name
 
-        items: List[Dict[str, Any]] = []
-        for entry in os.scandir(target):
-            try:
-                stat = entry.stat()
-                is_dir = entry.is_dir()
-                mod_time = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-                
-                # Rel path relative to root
-                entry_rel = os.path.relpath(entry.path, self.root_dir).replace("\\", "/")
-                
-                items.append({
-                    "name": entry.name,
-                    "rel_path": entry_rel,
-                    "is_dir": is_dir,
-                    "size_bytes": 0 if is_dir else stat.st_size,
-                    "modified": mod_time,
-                    "extension": os.path.splitext(entry.name)[1].lower() if not is_dir else ""
-                })
-            except Exception:
-                continue
+    def folder(self, path: str) -> dict:
+        target = self.find(path)
+        items = []
+        with os.scandir(target) as entries:
+            for entry in entries:
+                try:
+                    self.find(entry.path[len(str(self.root)):])
+                    info = entry.stat()
+                except OSError:  # a link that leads nowhere or outside, or a file that is gone again
+                    items.append({"name": entry.name, "path": None, "kind": "locked", "size": None, "changed": None})
+                    continue
+                kind = "folder" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "locked"
+                items.append({"name": entry.name, "kind": kind, "changed": info.st_mtime,
+                              "path": None if kind == "locked" else self._name(target / entry.name),
+                              "size": info.st_size if kind == "file" else None})
+        items.sort(key=lambda item: (item["kind"] != "folder", item["name"].lower()))
+        return {"root": self.root.name or str(self.root), "path": self._name(target), "items": items[:MOST], "more": max(0, len(items) - MOST)}
 
-        # Sort: directories first, then alphabetically
-        items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    def file(self, path: str) -> Path:
+        target = self.find(path)
+        if not stat.S_ISREG(target.stat().st_mode):  # reading a pipe or a device could take for ever
+            raise FileNotFoundError(path)
+        return target
 
-        current_rel = os.path.relpath(target, self.root_dir).replace("\\", "/")
-        if current_rel == ".":
-            current_rel = ""
-
-        return {
-            "root_name": os.path.basename(self.root_dir),
-            "current_path": current_rel,
-            "items": items
-        }
-
-    def read_file_preview(self, rel_path: str, max_bytes: int = 100_000) -> Dict[str, Any]:
-        target = self._resolve_path(rel_path)
-        if not os.path.exists(target) or not os.path.isfile(target):
-            raise FileNotFoundError("File not found")
-
-        stat = os.stat(target)
-        size = stat.st_size
-        
-        # Determine if binary or text
-        ext = os.path.splitext(target)[1].lower()
-        is_binary = ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".tar", ".gz", ".db", ".sqlite"]
-        
-        content = ""
-        truncated = False
-        
-        if not is_binary:
-            try:
-                with open(target, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read(max_bytes)
-                    if size > max_bytes:
-                        truncated = True
-            except Exception as e:
-                content = f"Error reading file: {str(e)}"
-
-        return {
-            "name": os.path.basename(target),
-            "rel_path": rel_path,
-            "size_bytes": size,
-            "is_binary": is_binary,
-            "truncated": truncated,
-            "content": content
-        }
-
-file_service = SafeFileService()
+    def preview(self, path: str) -> dict:
+        target = self.file(path)
+        with open(target, "rb") as file:
+            data = file.read(PREVIEW)
+        size = target.stat().st_size
+        text = None if b"\0" in data[:8000] else data.decode("utf-8", errors="replace")
+        return {"name": target.name, "path": self._name(target), "size": size, "text": text, "cut": text is not None and size > PREVIEW}

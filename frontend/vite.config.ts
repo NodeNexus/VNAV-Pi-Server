@@ -1,28 +1,13 @@
-import { defineConfig } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import path from 'path';
+import { defineConfig } from 'vite';
 
-// https://vitejs.dev/config/
 export default defineConfig({
-  plugins: [react()],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
-  },
+  base: './',
+  plugins: [react(), tailwindcss()],
+  build: { assetsInlineLimit: 0 }, // the server only allows fonts that come from itself, none inside the style sheet
   server: {
     port: 3000,
-    host: true,
-    proxy: {
-      '/api': {
-        target: 'http://localhost:8000',
-        changeOrigin: true,
-        ws: true,
-      },
-      '/ws': {
-        target: 'ws://localhost:8000',
-        ws: true,
-      },
-    },
+    proxy: { '/api': 'http://127.0.0.1:3050', '/ws': { target: 'ws://127.0.0.1:3050', ws: true } },
   },
 });

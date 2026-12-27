@@ -1,47 +1,29 @@
+# The dashboard in a container. The values come from the file .env, see .env.example.
 services:
-  vnavhomelab-backend:
-    build:
-      context: ./backend
-      dockerfile: ../deploy/Dockerfile.backend
-    container_name: vnavhomelab-backend
+  dashboard:
+    build: .
+    image: vnav-pi-server
+    container_name: vnav-pi-server
     restart: unless-stopped
+    # With its own network and processes, a container only sees itself. The dashboard has to see this machine.
+    network_mode: host
+    pid: host
     environment:
-      - HOST=0.0.0.0
-      - PORT=8000
-      - HOMELAB_HOSTNAME=vnavhomelab
-      - SAMPLING_INTERVAL=2.0
-      - RING_BUFFER_SIZE=120
-      - ADMIN_API_KEY=${ADMIN_API_KEY:-change-me}
-      - ALLOWED_ROOT_PATH=/host/homelab
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?Put a key of at least 16 characters into the file .env, see .env.example}
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-3050}
+      HOMELAB_HOSTNAME: ${HOMELAB_HOSTNAME:-}
+      HOST_ROOT: /host
+      ALLOWED_ROOT_PATH: ${FILES:+/host}${FILES:-}
     volumes:
-      # Read-only mounts for hardware sensors and metrics
-      - /sys/class/thermal:/sys/class/thermal:ro
-      - /proc:/host/proc:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      homelab-net:
-        aliases:
-          - backend
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
+      - data:/data
+      - /:/host:ro,rslave
+      # Whoever can use this socket can control the whole machine. Without this line, only the page "Containers" stays empty.
+      - /var/run/docker.sock:/var/run/docker.sock
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [DAC_READ_SEARCH] # to read FILES if it belongs to an account of this machine
+    security_opt: ["no-new-privileges:true"]
 
-  vnavhomelab-frontend:
-    build:
-      context: ./frontend
-      dockerfile: ../deploy/Dockerfile.frontend
-    container_name: vnavhomelab-frontend
-    restart: unless-stopped
-    ports:
-      # Expose dashboard on port 3050 to avoid conflicts with Grafana (3001) / Uptime Kuma (3002)
-      - "${DASHBOARD_PORT:-3050}:80"
-    depends_on:
-      - vnavhomelab-backend
-    networks:
-      - homelab-net
-
-networks:
-  homelab-net:
-    driver: bridge
+volumes:
+  data:

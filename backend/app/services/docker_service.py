@@ -1,155 +1,169 @@
-import os
-import datetime
-from typing import List, Dict, Any, Optional
-from app.schemas.telemetry import ContainerItem
+"""Talks to Docker itself, over its socket, with nothing but the standard library."""
+from __future__ import annotations
 
-class DockerService:
-    def __init__(self):
-        self.is_connected = False
-        self._mock_mode = True  # Used when docker daemon is not available locally
-        self._simulated_containers: List[Dict[str, Any]] = [
-            {
-                "id": "c1a93f01b234",
-                "name": "portainer-ce",
-                "image": "portainer/portainer-ce:latest",
-                "state": "running",
-                "status": "Up 14 days (healthy)",
-                "created": "2026-09-27T10:00:00Z",
-                "ports": ["9000:9000", "9443:9443"],
-                "cpu_percent": 0.4,
-                "memory_usage_mb": 45.2,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "d8e20f14a567",
-                "name": "grafana",
-                "image": "grafana/grafana:latest",
-                "state": "running",
-                "status": "Up 14 days",
-                "created": "2026-09-27T10:02:00Z",
-                "ports": ["3001:3000"],
-                "cpu_percent": 1.2,
-                "memory_usage_mb": 112.5,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "e4b31a89c789",
-                "name": "nodered",
-                "image": "nodered/node-red:latest",
-                "state": "running",
-                "status": "Up 14 days",
-                "created": "2026-09-27T10:03:00Z",
-                "ports": ["1880:1880"],
-                "cpu_percent": 0.8,
-                "memory_usage_mb": 88.0,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "f5c42b90d890",
-                "name": "uptime-kuma",
-                "image": "louislam/uptime-kuma:1",
-                "state": "running",
-                "status": "Up 14 days (healthy)",
-                "created": "2026-09-27T10:04:00Z",
-                "ports": ["3002:3001"],
-                "cpu_percent": 0.5,
-                "memory_usage_mb": 64.1,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "a6d53c01e901",
-                "name": "prometheus",
-                "image": "prom/prometheus:latest",
-                "state": "running",
-                "status": "Up 14 days",
-                "created": "2026-09-27T10:05:00Z",
-                "ports": ["9090:9090"],
-                "cpu_percent": 1.5,
-                "memory_usage_mb": 195.4,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "b7e64d12f012",
-                "name": "postgres-homelab",
-                "image": "postgres:16-alpine",
-                "state": "running",
-                "status": "Up 14 days (healthy)",
-                "created": "2026-09-27T10:06:00Z",
-                "ports": ["5432:5432"],
-                "cpu_percent": 0.3,
-                "memory_usage_mb": 74.8,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "c8f75e23a123",
-                "name": "minio-s3",
-                "image": "minio/minio:latest",
-                "state": "running",
-                "status": "Up 14 days (healthy)",
-                "created": "2026-09-27T10:07:00Z",
-                "ports": ["9000:9000", "9001:9001"],
-                "cpu_percent": 0.6,
-                "memory_usage_mb": 96.2,
-                "memory_limit_mb": 8192.0
-            },
-            {
-                "id": "d9a86f34b234",
-                "name": "redis-cache",
-                "image": "redis:7-alpine",
-                "state": "running",
-                "status": "Up 14 days",
-                "created": "2026-09-27T10:08:00Z",
-                "ports": ["6379:6379"],
-                "cpu_percent": 0.2,
-                "memory_usage_mb": 22.4,
-                "memory_limit_mb": 8192.0
-            }
-        ]
+import http.client
+import json
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
-    def check_connection(self) -> bool:
-        # Check standard Linux unix socket or env
-        if os.path.exists("/var/run/docker.sock"):
+from app.schemas.telemetry import Container
+
+ACTIONS = {"start": "started", "stop": "stopped", "restart": "restarted"}
+STATS_FOR = 4.0  # seconds that a measurement is kept
+
+
+class DockerError(Exception):
+    """Docker is missing, forbidden, or said no. The text can be shown to people."""
+
+
+class UnknownContainer(DockerError):
+    pass
+
+
+class _SocketConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("docker", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
+
+
+def split_stream(data: bytes) -> bytes:
+    """Output and errors arrive in blocks, each behind a header of 8 bytes."""
+    parts, at = [], 0
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at + 4:at + 8], "big")
+        parts.append(data[at + 8:at + 8 + size])
+        at += 8 + size
+    return b"".join(parts)
+
+
+def port_names(ports: list[dict]) -> list[str]:
+    names = []
+    for port in sorted(ports, key=lambda p: (p["PrivatePort"], p.get("PublicPort", 0))):
+        inside = f"{port['PrivatePort']}/{port['Type']}"
+        name = f"{port['PublicPort']} → {inside}" if port.get("PublicPort") else inside
+        if name not in names:  # the same port is listed for IPv4 and IPv6
+            names.append(name)
+    return names
+
+
+def memory_used(stats: dict) -> tuple[int | None, int | None]:
+    """Without the file cache, like `docker stats`. Raspberry Pi OS does not count memory unless it is told to."""
+    memory = stats.get("memory_stats") or {}
+    used = memory.get("usage")
+    if used is None:
+        return None, None
+    details = memory.get("stats") or {}
+    cache = details.get("inactive_file", details.get("total_inactive_file", 0))
+    return used - cache if cache < used else used, memory.get("limit")
+
+
+class Docker:
+    def __init__(self, address: str):
+        self._address = address
+        self._cpu_before: dict[str, tuple[int, int]] = {}
+        self._stats: tuple[float, dict[str, dict]] = (-STATS_FOR, {})
+
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        parts = urlsplit(self._address)
+        if parts.scheme == "unix":
+            if not hasattr(socket, "AF_UNIX"):
+                raise DockerError("Docker cannot be reached on this system. Set DOCKER_HOST to tcp://address:port.")
+            return _SocketConnection(parts.path, timeout)
+        if parts.scheme in ("tcp", "http") and parts.hostname:
+            return http.client.HTTPConnection(parts.hostname, parts.port or 2375, timeout=timeout)
+        raise DockerError("DOCKER_HOST must start with unix:// or tcp://.")
+
+    def _ask(self, method: str, path: str, timeout: float = 5.0) -> bytes:
+        connection = self._connect(timeout)
+        try:
+            connection.request(method, path)
+            answer = connection.getresponse()
+            body = answer.read()
+        except FileNotFoundError:
+            raise DockerError("Docker is not installed or not running.") from None
+        except PermissionError:
+            raise DockerError("This service may not use Docker. Add its user to the group docker.") from None
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Docker does not answer: {error or type(error).__name__}") from None
+        finally:
+            connection.close()
+        if answer.status >= 400:
             try:
-                import socket
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.connect("/var/run/docker.sock")
-                s.close()
-                self.is_connected = True
-                return True
-            except Exception:
-                pass
-        self.is_connected = False
-        return False
+                reason = json.loads(body)["message"]
+            except (ValueError, KeyError, TypeError):
+                reason = f"error {answer.status}"
+            raise DockerError(f"Docker said: {reason}")
+        return body
 
-    def list_containers(self) -> List[ContainerItem]:
-        # Return containers
-        items = []
-        for c in self._simulated_containers:
-            items.append(ContainerItem(**c))
-        return items
+    def _list(self) -> list[dict]:
+        return json.loads(self._ask("GET", "/containers/json?all=1"))
 
-    def restart_container(self, container_id: str) -> Dict[str, Any]:
-        for c in self._simulated_containers:
-            if c["id"] == container_id or c["name"] == container_id:
-                c["state"] = "running"
-                c["status"] = "Restarted just now (Up 1s)"
-                return {"success": True, "message": f"Container {c['name']} restarted successfully"}
-        return {"success": False, "message": f"Container {container_id} not found"}
+    def containers(self, with_stats: bool = False) -> list[Container]:
+        raw = self._list()
+        stats = self._measure([item["Id"] for item in raw if item["State"] == "running"]) if with_stats else {}
+        found = [Container(
+            id=item["Id"][:12],
+            name=(item.get("Names") or [item["Id"][:12]])[0].lstrip("/"),
+            image=item["Image"], state=item["State"], status=item["Status"], created=item["Created"],
+            ports=port_names(item.get("Ports") or []),
+            **stats.get(item["Id"], {}),
+        ) for item in raw]
+        return sorted(found, key=lambda container: (container.state != "running", container.name.lower()))
 
-    def stop_container(self, container_id: str) -> Dict[str, Any]:
-        for c in self._simulated_containers:
-            if c["id"] == container_id or c["name"] == container_id:
-                c["state"] = "exited"
-                c["status"] = "Exited (0) just now"
-                return {"success": True, "message": f"Container {c['name']} stopped"}
-        return {"success": False, "message": f"Container {container_id} not found"}
+    def _measure(self, ids: list[str]) -> dict[str, dict]:
+        taken, known = self._stats
+        if time.monotonic() - taken < STATS_FOR and set(ids) <= set(known):
+            return known
 
-    def start_container(self, container_id: str) -> Dict[str, Any]:
-        for c in self._simulated_containers:
-            if c["id"] == container_id or c["name"] == container_id:
-                c["state"] = "running"
-                c["status"] = "Up 2 seconds"
-                return {"success": True, "message": f"Container {c['name']} started"}
-        return {"success": False, "message": f"Container {container_id} not found"}
+        def one(container: str) -> dict:
+            try:
+                stats = json.loads(self._ask("GET", f"/containers/{container}/stats?stream=false&one-shot=true"))
+            except (DockerError, ValueError):  # it may have stopped just now
+                return {}
+            used, limit = memory_used(stats)
+            return {"cpu_percent": self._cpu(container, stats.get("cpu_stats") or {}), "memory_used": used, "memory_limit": limit}
 
-docker_service = DockerService()
+        with ThreadPoolExecutor(4) as pool:
+            found = dict(zip(ids, pool.map(one, ids)))
+        self._cpu_before = {container: value for container, value in self._cpu_before.items() if container in found}
+        self._stats = (time.monotonic(), found)
+        return found
+
+    def _cpu(self, container: str, cpu: dict) -> float | None:
+        """100 % is one full core, like in `docker stats`. It takes two measurements to know it."""
+        used, system = (cpu.get("cpu_usage") or {}).get("total_usage"), cpu.get("system_cpu_usage")
+        if used is None or system is None:
+            return None
+        before = self._cpu_before.get(container)
+        self._cpu_before[container] = (used, system)
+        if before is None or system <= before[1] or used < before[0]:
+            return None
+        return round(100 * (used - before[0]) / (system - before[1]) * (cpu.get("online_cpus") or 1), 1)
+
+    def _find(self, wanted: str) -> tuple[str, str]:
+        """Only what Docker has listed is ever put into an address."""
+        for item in self._list():
+            name = (item.get("Names") or [""])[0].lstrip("/")
+            if wanted in (item["Id"], item["Id"][:12], name):
+                return item["Id"], name or item["Id"][:12]
+        raise UnknownContainer("There is no such container.")
+
+    def act(self, wanted: str, action: str) -> str:
+        container, name = self._find(wanted)
+        wait = "" if action == "start" else "?t=10"
+        self._ask("POST", f"/containers/{container}/{action}{wait}", timeout=30)
+        self._stats = (-STATS_FOR, {})
+        return f"{name} was {ACTIONS[action]}"
+
+    def logs(self, wanted: str, lines: int) -> str:
+        container, _ = self._find(wanted)
+        plain = json.loads(self._ask("GET", f"/containers/{container}/json"))["Config"]["Tty"]
+        data = self._ask("GET", f"/containers/{container}/logs?stdout=1&stderr=1&timestamps=1&tail={int(lines)}", timeout=15)
+        return (data if plain else split_stream(data)).decode("utf-8", errors="replace")

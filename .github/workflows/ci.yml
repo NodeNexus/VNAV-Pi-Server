@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # the release waits for all of this
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend, Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13", "3.14"]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  page:
+    name: Web page and release file
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run demo
+      - run: npm run build
+      - run: shellcheck install.sh uninstall.sh deploy/*.sh
+        working-directory: .
+      - run: deploy/pack.sh
+        working-directory: .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vnav-pi-server
+          path: vnav-pi-server.tar.gz
+          retention-days: 7
+
+  install:
+    name: Installer on ${{ matrix.machine }}
+    needs: page
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: vnav-pi-server
+      - run: tar xzf vnav-pi-server.tar.gz
+      - run: >
+          sudo deploy/test-install.sh vnav-pi-server
+          uname,hostnamectl,uptime,top,free,failed,journal,df,lsblk,ip,route,ports,docker,docker-disk
+
+  debian:
+    name: Installer on Debian ${{ matrix.debian }}, the base of Raspberry Pi OS
+    needs: page
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [12, 13]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: vnav-pi-server
+      - run: tar xzf vnav-pi-server.tar.gz
+      - name: Start Debian with systemd
+        run: |
+          docker run --detach --name pi --hostname test-pi --privileged --tmpfs /run --tmpfs /tmp --volume "$PWD:/work" --workdir /work debian:${{ matrix.debian }} sh -c '
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv dbus python3 procps iproute2 acl >/dev/null && exec /sbin/init'
+          timeout 180 sh -c 'until docker exec pi systemctl is-active --quiet multi-user.target; do sleep 1; done'
+      # The disk of a container is no disk of its own, so "df" is missing in this list.
+      - run: docker exec pi deploy/test-install.sh vnav-pi-server uname,hostnamectl,uptime,top,free,df,failed,journal,lsblk,ip,route,ports
+
+  container:
+    name: Container on ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Without a key nothing starts
+        run: |
+          if docker compose config 2>said.txt; then exit 1; fi
+          grep "at least 16 characters" said.txt
+      - name: Start
+        run: |
+          mkdir -p "$HOME/shared/folder" && echo "Hello, Grüße" > "$HOME/shared/hello.txt" && ln -s /etc "$HOME/shared/outside"
+          chmod 700 "$HOME/shared"
+          printf 'ADMIN_API_KEY=%s\nFILES=%s\n' "a-key-only-for-this-test" "$HOME/shared" > .env
+          docker run --detach --init --name hello alpine:3 sh -c 'echo hello from inside; while :; do sleep 0.1; done'
+          docker compose up --detach --build --wait
+      - name: Compare with this machine
+        run: python3 deploy/check.py http://127.0.0.1:3050 --container hello --files "$HOME/shared" --commands uname,uptime,top,free,df,lsblk,ip,route,ports
+        env:
+          ADMIN_API_KEY: a-key-only-for-this-test
+      - name: The list of services survives a new container
+        run: |
+          before=$(docker compose exec -T dashboard cat /data/services.json)
+          docker compose up --detach --force-recreate --wait
+          test "$before" = "$(docker compose exec -T dashboard cat /data/services.json)"
+      - if: always()
+        run: docker compose logs

@@ -1,116 +1,153 @@
-from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+"""What the API sends. A value that cannot be read is null, never a guess."""
+from __future__ import annotations
 
-class CpuMetrics(BaseModel):
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class Cpu(BaseModel):
     percent: float
-    cores_logical: int
-    cores_physical: Optional[int] = None
-    frequency_mhz: Optional[float] = None
-    per_cpu: List[float] = Field(default_factory=list)
-    load_avg_1m: Optional[float] = None
-    load_avg_5m: Optional[float] = None
-    load_avg_15m: Optional[float] = None
+    cores: list[float]
+    physical_cores: int | None = None
+    frequency_mhz: float | None = None
+    load: tuple[float, float, float] | None = None
 
-class MemoryMetrics(BaseModel):
-    total_bytes: int
-    used_bytes: int
-    free_bytes: int
+
+class Memory(BaseModel):
+    total: int
+    used: int
+    available: int
     percent: float
-    available_bytes: int
-    cached_bytes: Optional[int] = 0
-    buffers_bytes: Optional[int] = 0
-    swap_total: Optional[int] = 0
-    swap_used: Optional[int] = 0
-    swap_percent: Optional[float] = 0.0
+    cached: int | None = None
+    swap_total: int
+    swap_used: int
+    swap_percent: float
 
-class TemperatureMetrics(BaseModel):
-    celsius: Optional[float] = None
-    status: str = "optimal"  # optimal (<60), warm (60-75), high (>75), unavailable
-    sensor_name: str = "Broadcom BCM2712 / SoC"
 
-class DiskMetrics(BaseModel):
-    total_bytes: int
-    used_bytes: int
-    free_bytes: int
+class Temperature(BaseModel):
+    celsius: float
+    status: Literal["normal", "warm", "hot"]
+    sensor: str
+
+
+class Power(BaseModel):
+    """What the firmware of a Raspberry Pi says about its supply and speed."""
+    now: list[str]
+    since_start: list[str]
+
+
+class Disk(BaseModel):
+    mount: str
+    device: str
+    filesystem: str
+    total: int
+    used: int
+    free: int
     percent: float
-    mount_point: str = "/"
-    read_bytes_sec: float = 0.0
-    write_bytes_sec: float = 0.0
 
-class NetworkInterface(BaseModel):
+
+class Interface(BaseModel):
     name: str
-    ip: Optional[str] = None
-    netmask: Optional[str] = None
-    mac: Optional[str] = None
-    is_up: bool = True
-    speed_mbps: Optional[int] = None
-    rx_bytes: int = 0
-    tx_bytes: int = 0
+    ip: str | None = None
+    netmask: str | None = None
+    mac: str | None = None
+    up: bool
+    speed_mbps: int | None = None
+    physical: bool
+    received: int
+    sent: int
+    download: float | None = None
+    upload: float | None = None
 
-class NetworkMetrics(BaseModel):
-    rx_bytes_sec: float = 0.0
-    tx_bytes_sec: float = 0.0
-    local_ip: str = "127.0.0.1"
-    tailscale_connected: bool = False
-    tailscale_ip: Optional[str] = None
-    cloudflare_tunnel_active: bool = False
-    interfaces: List[NetworkInterface] = Field(default_factory=list)
 
-class SystemSummary(BaseModel):
-    hostname: str
-    os_name: str
+class Network(BaseModel):
+    download: float | None = None
+    upload: float | None = None
+    local_ip: str | None = None
+    gateway: str | None = None
+    tailscale_ip: str | None = None
+    cloudflare_tunnel: bool
+    interfaces: list[Interface]
+
+
+class Count(BaseModel):
+    running: int
+    total: int
+
+
+class Reading(BaseModel):
+    """One look at the machine. Rates are in bytes per second."""
+    time: float
+    model: str | None
+    os: str
     kernel: str
-    arch: str
+    architecture: str
     uptime_seconds: float
-    uptime_formatted: str
-    server_time: str
-    cpu: CpuMetrics
-    memory: MemoryMetrics
-    temperature: TemperatureMetrics
-    storage: DiskMetrics
-    network: NetworkMetrics
-    services_online: int = 0
-    services_total: int = 8
-    containers_running: int = 0
-    containers_total: int = 0
+    cpu: Cpu
+    memory: Memory
+    temperature: Temperature | None
+    fan_rpm: int | None
+    power: Power | None
+    disks: list[Disk]
+    disk_read: float | None
+    disk_write: float | None
+    network: Network
 
-class ServiceItem(BaseModel):
-    id: str
+
+class Snapshot(Reading):
     name: str
-    category: str
-    icon: str
-    port: int
-    url: str
-    description: str
-    status: str = "unknown"  # running, stopped, unhealthy, unknown
-    response_time_ms: Optional[float] = None
-    last_checked: Optional[str] = None
+    services: Count
+    containers: Count | None
 
-class ContainerItem(BaseModel):
+
+class ServiceEntry(BaseModel):
+    """A program to watch, as it is written in services.json."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+    name: str = Field(min_length=1, max_length=60)
+    description: str = Field("", max_length=160)
+    category: str = Field("Other", min_length=1, max_length=40)
+    check: Literal["http", "https", "tcp"] = "http"
+    host: str = Field("127.0.0.1", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$|^::1$")
+    port: int = Field(ge=1, le=65535)
+    path: str = Field("/", pattern=r"^/[!-~]*$", max_length=200)
+    link: str = Field("auto", max_length=300)
+
+    @field_validator("link")
+    @classmethod
+    def only_web_addresses(cls, link: str) -> str:
+        if link not in ("auto", "none"):
+            parts = urlsplit(link)
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                raise ValueError("must be auto, none, or an address that starts with http:// or https://")
+        return link
+
+
+class Service(ServiceEntry):
+    status: Literal["running", "unhealthy", "stopped", "unknown"] = "unknown"
+    response_ms: float | None = None
+    checked: float | None = None
+
+
+class Container(BaseModel):
     id: str
     name: str
     image: str
-    state: str  # running, exited, paused, restarting
+    state: str
     status: str
-    created: str
-    ports: List[str] = Field(default_factory=list)
-    cpu_percent: Optional[float] = None
-    memory_usage_mb: Optional[float] = None
-    memory_limit_mb: Optional[float] = None
+    created: float
+    ports: list[str]
+    cpu_percent: float | None = None
+    memory_used: int | None = None
+    memory_limit: int | None = None
 
-class LogItem(BaseModel):
-    id: str
-    timestamp: str
-    severity: str  # INFO, WARN, ERROR, DEBUG
+
+class Event(BaseModel):
+    id: int
+    time: float
+    severity: Literal["INFO", "WARN", "ERROR"]
     source: str
     message: str
-
-class HistoricalPoint(BaseModel):
-    timestamp: str
-    time_label: str
-    cpu: float
-    memory: float
-    disk_read_kb: float = 0.0
-    disk_write_kb: float = 0.0
-    network_rx_kb: float = 0.0
-    network_tx_kb: float = 0.0

@@ -1,81 +1,40 @@
-import React, { useState, useEffect } from 'react';
-import { Menu, RefreshCw, Shield, Bell, Wifi, Activity } from 'lucide-react';
-import { SystemSummary } from '../../types/telemetry';
+import { Lock, LockOpen, Menu } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { LiveState } from '../../lib/api.ts';
+import { useKey } from '../../lib/key.tsx';
+import { KeyForm } from '../common/KeyGate.tsx';
+import { Button } from '../common/ui.tsx';
 
-interface HeaderProps {
-  onOpenMobileSidebar: () => void;
-  activeTitle: string;
-  summary: SystemSummary | null;
-  isConnected: boolean;
-  onRefresh: () => void;
-}
+const STATES = { connecting: ['bg-slate-500', 'Connecting'], live: ['bg-emerald-400', 'Live'], offline: ['bg-rose-500', 'No connection'] } as const;
 
-export const Header: React.FC<HeaderProps> = ({
-  onOpenMobileSidebar,
-  activeTitle,
-  summary,
-  isConnected,
-  onRefresh,
-}) => {
-  const [timeStr, setTimeStr] = useState<string>('');
+export function Header({ title, state, onMenu }: { title: string; state: LiveState; onMenu: () => void }) {
+  const { open, lock } = useKey();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [asked, setAsked] = useState(0); // a fresh form every time
+  const [dot, text] = STATES[state];
 
   useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      setTimeStr(
-        now.toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        })
-      );
-    };
-    updateTime();
-    const interval = setInterval(updateTime, 1000);
-    return () => clearInterval(interval);
-  }, []);
+    if (open) dialog.current?.close();
+  }, [open]);
 
   return (
-    <header className="sticky top-0 z-30 h-14 bg-brand-darkest/80 backdrop-blur-xl border-b border-brand-border px-4 lg:px-8 flex items-center justify-between">
-      <div className="flex items-center gap-3">
-        <button
-          onClick={onOpenMobileSidebar}
-          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 lg:hidden transition-colors"
-          aria-label="Open sidebar"
-        >
-          <Menu className="w-5 h-5" />
-        </button>
-        <div className="flex items-center gap-2">
-          <span className="text-xs uppercase tracking-widest text-slate-500 font-semibold hidden sm:inline">
-            HOMELAB /
-          </span>
-          <h2 className="text-sm font-semibold text-slate-100 capitalize">{activeTitle}</h2>
-        </div>
+    <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-brand-border bg-brand-darkest/90 px-4 backdrop-blur lg:px-8">
+      <div className="flex items-center gap-2">
+        <button type="button" onClick={onMenu} aria-label="Open the menu" className="rounded-lg p-2 text-slate-300 hover:bg-slate-800 lg:hidden"><Menu className="size-5" /></button>
+        <span className="text-sm font-semibold">{title}</span>
       </div>
-
       <div className="flex items-center gap-3">
-        {/* Live Clock */}
-        <div className="hidden md:flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-900/60 border border-brand-border text-xs font-mono text-cyan-300">
-          <Activity className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
-          <span>{timeStr}</span>
-        </div>
-
-        {/* Tailscale / Tunnel indicator */}
-        <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] font-medium text-emerald-400">
-          <Wifi className="w-3 h-3" />
-          <span>Mesh Active</span>
-        </div>
-
-        {/* Refresh button */}
-        <button
-          onClick={onRefresh}
-          title="Refresh telemetry"
-          className="p-1.5 rounded-lg text-slate-400 hover:text-cyan-400 hover:bg-slate-800/60 border border-transparent hover:border-cyan-500/30 transition-all"
-        >
-          <RefreshCw className="w-4 h-4" />
-        </button>
+        <span role="status" className="flex items-center gap-2 text-sm text-slate-300"><span className={`size-2 rounded-full ${dot}`} aria-hidden />{text}</span>
+        {open
+          ? <Button icon={LockOpen} onClick={lock} title="Forget the admin key in this tab">Lock</Button>
+          : <Button icon={Lock} onClick={() => { setAsked(asked + 1); dialog.current?.showModal(); }}>Unlock</Button>}
       </div>
+      <dialog ref={dialog} aria-label="Enter the admin key" className="card m-auto w-[min(28rem,calc(100vw-2rem))] p-6 text-slate-100 backdrop:bg-black/70">
+        <h2 className="mb-1 font-semibold">Enter the admin key</h2>
+        <p className="mb-4 text-sm text-slate-400">It opens files, commands, container logs and everything that changes something.</p>
+        <KeyForm key={asked} />
+        <form method="dialog" className="mt-3 text-right"><Button type="submit">Cancel</Button></form>
+      </dialog>
     </header>
   );
-};
+}

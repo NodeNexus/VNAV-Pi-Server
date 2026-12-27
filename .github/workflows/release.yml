@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag and program name the same version
+        run: grep -qx "__version__ = \"${GITHUB_REF_NAME#v}\"" backend/app/__init__.py
+      - uses: actions/download-artifact@v8
+        with:
+          name: vnav-pi-server
+      - run: sha256sum vnav-pi-server.tar.gz | tee vnav-pi-server.tar.gz.sha256
+      - run: gh release create "$GITHUB_REF_NAME" vnav-pi-server.tar.gz vnav-pi-server.tar.gz.sha256 --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

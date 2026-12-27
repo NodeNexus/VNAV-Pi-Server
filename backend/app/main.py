@@ -1,38 +1,51 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+"""Puts the API, the live connection and the web page together."""
+from __future__ import annotations
+
 from contextlib import asynccontextmanager
 
-from app.core.config import settings
-from app.api.routes import router as api_router
-from app.api.websocket import router as ws_router
+from fastapi import FastAPI
+from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print(f"[vnavhomelab] Telemetry Server starting on {settings.HOST}:{settings.PORT}")
-    print(f"[vnavhomelab] Hardware Target: Raspberry Pi 5 / Linux aarch64 (Host: {settings.HOSTNAME})")
-    yield
-    print(f"[vnavhomelab] Server shutting down")
+from app import __version__
+from app.api.routes import router as api
+from app.api.websocket import router as live
+from app.core.config import Settings, load
+from app.services.monitor import Monitor
 
-app = FastAPI(
-    title="vnavhomelab - Raspberry Pi 5 Telemetry API",
-    version=settings.VERSION,
-    description="Real-time hardware telemetry and container management API for vnavhomelab",
-    lifespan=lifespan
-)
+HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
-# CORS middleware for local development and dashboard access
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Mount API and WebSocket routers
-app.include_router(api_router, prefix="/api")
-app.include_router(ws_router)
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or load()
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app.main:app", host=settings.HOST, port=settings.PORT, reload=False)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await app.state.monitor.start()
+        yield
+        await app.state.monitor.stop()
+
+    app = FastAPI(title="vnavhomelab", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/api/openapi.json")
+    app.state.monitor = Monitor(settings)
+
+    @app.middleware("http")
+    async def headers(request, call_next):
+        answer = await call_next(request)
+        answer.headers.update(HEADERS)
+        kept = request.url.path.startswith("/assets/") and answer.status_code == 200  # their names change with their content
+        answer.headers["Cache-Control"] = "public, max-age=31536000, immutable" if kept else "no-cache"
+        return answer
+
+    app.include_router(api)
+    app.include_router(live)
+    if (settings.web_dir / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=settings.web_dir, html=True))
+    else:
+        @app.get("/")
+        def not_built() -> PlainTextResponse:
+            return PlainTextResponse("The web page is not built yet. In the folder frontend: npm ci && npm run build\n", 503)
+    return app
