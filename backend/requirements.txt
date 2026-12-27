@@ -1,7 +1,4 @@
-fastapi>=0.115.0
-uvicorn>=0.30.0
-pydantic>=2.8.0
-psutil>=6.0.0
-websockets>=12.0
-requests>=2.32.0
-python-multipart>=0.0.9
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+websockets>=13
+psutil>=6

@@ -1,190 +1,200 @@
-from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, Query, Header, Body
-from pydantic import BaseModel
+"""The API. Looking is open to everyone who can reach the page, everything else needs the admin key."""
+from __future__ import annotations
 
-from app.core.config import settings
-from app.schemas.telemetry import (
-    SystemSummary,
-    CpuMetrics,
-    NetworkMetrics,
-    DiskMetrics,
-    ServiceItem,
-    ContainerItem,
-    LogItem,
-    HistoricalPoint
-)
-from app.services.telemetry import telemetry_collector
-from app.services.health_checker import health_checker
-from app.services.docker_service import docker_service
-from app.services.logs_service import logs_service
-from app.services.file_service import file_service
-from app.services.terminal_service import terminal_service
+import asyncio
+from typing import Annotated, Literal
 
-router = APIRouter()
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel, Field
 
-class ServiceUrlUpdate(BaseModel):
-    url: str
+from app import __version__
+from app.core.auth import require_key
+from app.schemas.telemetry import Container, Event, Service, ServiceEntry, Snapshot
+from app.services import terminal_service
+from app.services.docker_service import DockerError, UnknownContainer
+from app.services.file_service import Files
+from app.services.health_checker import MOST, DuplicateId, discover
+from app.services.history import RANGES
+from app.services.monitor import LONGEST, SHORTEST, Monitor
 
-class ContainerActionRequest(BaseModel):
-    action: str  # start, stop, restart
-    api_key: Optional[str] = None
+router = APIRouter(prefix="/api")
 
-class TerminalExecRequest(BaseModel):
-    command_alias: Optional[str] = None
-    custom_command: Optional[str] = None
-    api_key: Optional[str] = None
 
-class SettingsUpdateRequest(BaseModel):
-    sampling_interval: Optional[float] = None
-    simulation_mode: Optional[bool] = None
+def monitor_of(request: Request) -> Monitor:
+    return request.app.state.monitor
+
+
+Home = Annotated[Monitor, Depends(monitor_of)]
+with_key = [Depends(require_key)]
+
 
 @router.get("/health")
-def get_health():
-    return {
-        "status": "healthy",
-        "service": settings.PROJECT_NAME,
-        "version": settings.VERSION,
-        "hostname": settings.HOSTNAME,
-        "target_device": "Raspberry Pi 5"
-    }
+def health() -> dict:
+    return {"status": "ok", "version": __version__}
 
-@router.get("/system/summary", response_model=SystemSummary)
-def get_system_summary():
-    summary = telemetry_collector.get_system_summary()
-    # Update service and container counts
-    services = health_checker.get_all_services()
-    containers = docker_service.list_containers()
-    summary.services_online = len([s for s in services if s.status == "running"])
-    summary.services_total = len(services)
-    summary.containers_running = len([c for c in containers if c.state == "running"])
-    summary.containers_total = len(containers)
-    return summary
 
-@router.get("/system/metrics", response_model=CpuMetrics)
-def get_cpu_metrics():
-    return telemetry_collector.get_cpu_metrics()
+@router.get("/key", dependencies=with_key, status_code=204)
+def check_key() -> Response:
+    """Lets the page find out whether a key is right."""
+    return Response(status_code=204)
 
-@router.get("/network/metrics", response_model=NetworkMetrics)
-def get_network_metrics():
-    net, _, _ = telemetry_collector.get_network_metrics()
-    return net
 
-@router.get("/storage", response_model=DiskMetrics)
-def get_storage_metrics():
-    disk, _, _ = telemetry_collector.get_disk_metrics()
-    return disk
+# ---------- values ----------
+@router.get("/summary")
+def summary(home: Home) -> Snapshot:
+    if home.snapshot is None:
+        raise HTTPException(503, "The first measurement is not ready yet. Try again in a second.", headers={"Retry-After": "1"})
+    return home.snapshot
 
-@router.get("/history", response_model=List[HistoricalPoint])
-def get_history(limit: int = Query(120, ge=10, le=500)):
-    points = telemetry_collector.get_history()
-    return points[-limit:]
 
-@router.get("/services", response_model=List[ServiceItem])
-def get_services():
-    return health_checker.get_all_services()
+@router.get("/history")
+def history(home: Home, range: Literal[tuple(RANGES)] = "15m") -> dict:
+    return home.history.get(range)
 
-@router.post("/services/{service_id}/url")
-def update_service_url(service_id: str, payload: ServiceUrlUpdate):
-    health_checker.update_service_url(service_id, payload.url)
-    return {"success": True, "message": f"Updated URL for {service_id}"}
 
-@router.get("/containers", response_model=List[ContainerItem])
-def get_containers():
-    return docker_service.list_containers()
+@router.get("/events")
+def events(home: Home, limit: Annotated[int, Query(ge=1, le=500)] = 50, severity: Literal["INFO", "WARN", "ERROR"] | None = None,
+           source: str | None = None, search: str | None = None) -> dict[str, list[Event] | list[str]]:
+    return {"events": home.events.newest(limit, severity, source, search), "sources": home.events.sources()}
 
-@router.post("/containers/{container_id}/action")
-def perform_container_action(
-    container_id: str,
-    payload: ContainerActionRequest,
-    x_api_key: Optional[str] = Header(None)
-):
-    # Verify auth
-    auth_key = payload.api_key or x_api_key
-    if auth_key != settings.ADMIN_API_KEY:
-        raise HTTPException(status_code=403, detail="Invalid API Key or unauthorized container control")
 
-    action = payload.action.lower()
-    if action == "restart":
-        res = docker_service.restart_container(container_id)
-        logs_service.add_log("INFO", "docker", f"User restarted container {container_id}")
-        return res
-    elif action == "stop":
-        res = docker_service.stop_container(container_id)
-        logs_service.add_log("WARN", "docker", f"User stopped container {container_id}")
-        return res
-    elif action == "start":
-        res = docker_service.start_container(container_id)
-        logs_service.add_log("INFO", "docker", f"User started container {container_id}")
-        return res
-    else:
-        raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
+# ---------- services ----------
+@router.get("/services")
+def services(home: Home) -> list[Service]:
+    return home.services.all()
 
-@router.get("/logs", response_model=List[LogItem])
-def get_logs(
-    limit: int = Query(50, ge=1, le=200),
-    severity: Optional[str] = Query(None),
-    search: Optional[str] = Query(None),
-    source: Optional[str] = Query(None)
-):
-    return logs_service.get_logs(limit=limit, severity=severity, search=search, source=source)
 
-@router.post("/terminal/run")
-def run_terminal_command(
-    payload: TerminalExecRequest,
-    x_api_key: Optional[str] = Header(None)
-):
-    auth_key = payload.api_key or x_api_key
-    if auth_key != settings.ADMIN_API_KEY:
-        raise HTTPException(status_code=403, detail="Authentication required for terminal execution")
+@router.post("/services/check")
+async def check_services(home: Home) -> list[Service]:
+    await home.check_services(at_least_every=2)
+    return home.services.all()
 
-    result = terminal_service.execute_command(
-        cmd_alias=payload.command_alias or "",
-        custom_cmd=payload.custom_command
-    )
-    logs_service.add_log("INFO", "terminal", f"Executed command: {payload.command_alias or payload.custom_command}")
-    return result
 
-@router.get("/files/list")
-def list_files(path: str = Query("")):
+@router.get("/services/found", dependencies=with_key)
+def found_services(home: Home) -> list[ServiceEntry]:
+    entries = home.services.entries or []
+    taken = {entry.id for entry in entries}
+    return [entry for entry in discover((entry.host, entry.port) for entry in entries) if entry.id not in taken]
+
+
+@router.put("/services", dependencies=with_key)
+async def save_services(home: Home, entries: Annotated[list[ServiceEntry], Field(max_length=MOST)]) -> list[Service]:
     try:
-        return file_service.list_directory(path)
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        home.services.save(entries)
+    except DuplicateId as error:
+        raise HTTPException(422, str(error)) from None
+    except OSError as error:
+        raise HTTPException(500, f"The list cannot be saved: {error.strerror}") from None
+    home.events.add("INFO", "services", f"The list of services was changed ({len(entries)} entries)")
+    await home.check_services()
+    return home.services.all()
 
-@router.get("/files/preview")
-def preview_file(path: str = Query(...)):
+
+# ---------- containers ----------
+class Containers(BaseModel):
+    available: bool
+    problem: str | None = None
+    containers: list[Container] = []
+
+
+@router.get("/containers")
+def containers(home: Home) -> Containers:
     try:
-        return file_service.read_file_preview(path)
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return Containers(available=True, containers=home.docker.containers(with_stats=True))
+    except DockerError as error:
+        return Containers(available=False, problem=str(error))
+
+
+def docker_says(error: DockerError) -> HTTPException:
+    return HTTPException(404 if isinstance(error, UnknownContainer) else 502, str(error))
+
+
+@router.post("/containers/{container}/{action}", dependencies=with_key)
+async def container_action(home: Home, container: str, action: Literal["start", "stop", "restart"]) -> dict:
+    try:
+        message = await asyncio.to_thread(home.docker.act, container, action)
+    except DockerError as error:
+        raise docker_says(error) from None
+    home.events.add("INFO", "dashboard", f"{message} from this page")
+    await home.look_at_docker()
+    return {"message": message}
+
+
+@router.get("/containers/{container}/logs", dependencies=with_key)
+def container_logs(home: Home, container: str, lines: Annotated[int, Query(ge=1, le=2000)] = 200) -> PlainTextResponse:
+    try:
+        return PlainTextResponse(home.docker.logs(container, lines))
+    except DockerError as error:
+        raise docker_says(error) from None
+
+
+# ---------- commands ----------
+@router.get("/commands")
+def commands() -> list[dict]:
+    return terminal_service.listing()
+
+
+@router.post("/commands/{name}", dependencies=with_key)
+def run_command(home: Home, name: str) -> dict:
+    command = terminal_service.COMMANDS.get(name)
+    if command is None:
+        raise HTTPException(404, "There is no such command.")
+    home.events.add("INFO", "dashboard", f"Command: {' '.join(command.line)}")
+    return terminal_service.run(command)
+
+
+# ---------- files ----------
+def files_of(home: Home) -> Files:
+    if home.files is None:
+        raise HTTPException(404, "No folder is shared. Set ALLOWED_ROOT_PATH to one and restart the server.")
+    return home.files
+
+
+Shared = Annotated[Files, Depends(files_of)]
+
+
+def open_or_explain(action, path: str):
+    try:
+        return action(path)
+    except PermissionError:
+        raise HTTPException(403, "This cannot be opened: it is outside the shared folder, or the service has no right to read it.") from None
+    except (FileNotFoundError, NotADirectoryError):
+        raise HTTPException(404, "This does not exist (any more).") from None
+
+
+@router.get("/files", dependencies=with_key)
+def folder(files: Shared, path: str = "") -> dict:
+    return open_or_explain(files.folder, path)
+
+
+@router.get("/files/preview", dependencies=with_key)
+def preview(files: Shared, path: str) -> dict:
+    return open_or_explain(files.preview, path)
+
+
+@router.get("/files/download", dependencies=with_key)
+def download(files: Shared, path: str) -> FileResponse:
+    target = open_or_explain(files.file, path)
+    return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+
+
+# ---------- settings ----------
+class Preferences(BaseModel):
+    sampling_interval: float = Field(ge=SHORTEST, le=LONGEST)
+
 
 @router.get("/settings")
-def get_settings():
-    return {
-        "hostname": settings.HOSTNAME,
-        "sampling_interval": settings.SAMPLING_INTERVAL_SECONDS,
-        "history_buffer_size": settings.RING_BUFFER_SIZE,
-        "simulation_mode": health_checker.dev_simulation_mode,
-        "os_target": "Raspberry Pi 5 (ARM64)",
-        "allowed_root_path": settings.ALLOWED_ROOT_PATH
-    }
+def settings(home: Home) -> dict:
+    return {"version": __version__, "name": home.settings.name, "sampling_interval": home.interval, "shortest": SHORTEST, "longest": LONGEST,
+            "key_set": home.settings.admin_key is not None, "files_shared": home.files is not None}
 
-@router.post("/settings")
-def update_settings(payload: SettingsUpdateRequest):
-    if payload.sampling_interval is not None and 0.5 <= payload.sampling_interval <= 10.0:
-        settings.SAMPLING_INTERVAL_SECONDS = payload.sampling_interval
-    if payload.simulation_mode is not None:
-        health_checker.dev_simulation_mode = payload.simulation_mode
-    return {
-        "success": True,
-        "sampling_interval": settings.SAMPLING_INTERVAL_SECONDS,
-        "simulation_mode": health_checker.dev_simulation_mode
-    }
+
+@router.put("/settings", dependencies=with_key)
+def save_settings(home: Home, wanted: Preferences) -> dict:
+    try:
+        home.set_interval(wanted.sampling_interval)
+    except OSError as error:
+        raise HTTPException(500, f"The settings cannot be saved: {error.strerror}") from None
+    home.events.add("INFO", "dashboard", f"Measures every {wanted.sampling_interval:g} seconds now")
+    return settings(home)

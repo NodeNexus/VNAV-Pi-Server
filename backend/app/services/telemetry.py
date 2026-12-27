@@ -1,304 +1,294 @@
+"""Reads the values of this machine. What cannot be read is None, never a guess."""
+from __future__ import annotations
+
+import ipaddress
 import os
-import time
-import socket
 import platform
-import datetime
-from collections import deque
-from typing import List, Dict, Optional, Any, Tuple
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import psutil
 
-from app.core.config import settings
-from app.schemas.telemetry import (
-    CpuMetrics,
-    MemoryMetrics,
-    TemperatureMetrics,
-    DiskMetrics,
-    NetworkMetrics,
-    NetworkInterface,
-    SystemSummary,
-    HistoricalPoint
-)
+from app.schemas.telemetry import Cpu, Disk, Interface, Memory, Network, Power, Reading, Temperature
 
-class TelemetryCollector:
-    def __init__(self, history_size: int = 120):
-        self.history_size = history_size
-        self.history: deque = deque(maxlen=history_size)
-        
-        # Track previous readings for delta throughput calculations
-        self.last_net_time: float = time.time()
-        self.last_net_io = psutil.net_io_counters()
-        
-        self.last_disk_time: float = time.time()
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+CPU_SENSORS = ("cpu_thermal", "soc_thermal", "coretemp", "k10temp", "zenpower")
+WARM, HOT = 70.0, 80.0  # a Raspberry Pi slows itself down from 80 °C
+NO_MODEL = {"", "none", "default string", "system product name", "to be filled by o.e.m."}
+VIRTUAL = re.compile(r"lo\b|loopback|docker|br-|veth|virbr|vethernet|tailscale|tun|tap|wg|isatap|teredo", re.I)
+POWER_BITS = {
+    0: "The supply voltage is too low",
+    1: "The processor speed is capped",
+    2: "The processor is slowed down",
+    3: "The soft temperature limit is reached",
+}
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text("utf-8", errors="replace").strip("\0 \r\n\t")
+    except OSError:
+        return None
+
+
+def read_model(root: Path) -> str | None:
+    """"Raspberry Pi 5 Model B Rev 1.0", or the product name of a PC."""
+    for place in ("sys/firmware/devicetree/base/model", "sys/class/dmi/id/product_name"):
+        model = read_text(root / place)
+        if model and model.lower() not in NO_MODEL:
+            return model
+    return None
+
+
+def read_os(root: Path) -> str:
+    found = re.search(r'^PRETTY_NAME="?([^"\n]+)', read_text(root / "etc/os-release") or "", re.M)
+    return found[1] if found else f"{platform.system()} {platform.release()}".strip()
+
+
+def read_temperature() -> Temperature | None:
+    try:
+        sensors = psutil.sensors_temperatures()
+    except (AttributeError, OSError):  # Windows and macOS have no such function
+        return None
+    names = [name for name in (*CPU_SENSORS, *sensors) if sensors.get(name)]
+    if not names:
+        return None
+    celsius = max(sensor.current for sensor in sensors[names[0]])
+    status = "hot" if celsius >= HOT else "warm" if celsius >= WARM else "normal"
+    return Temperature(celsius=round(celsius, 1), status=status, sensor=names[0])
+
+
+def read_fan() -> int | None:
+    try:
+        fans = psutil.sensors_fans()
+    except (AttributeError, OSError):
+        return None
+    return next((int(fan.current) for group in fans.values() for fan in group), None)
+
+
+def parse_power(text: str) -> Power | None:
+    """The answer of `vcgencmd get_throttled`, for example throttled=0x50005."""
+    found = re.search(r"throttled=0x([0-9a-fA-F]+)", text)
+    if not found:
+        return None
+    flags = int(found[1], 16)
+    return Power(now=[name for bit, name in POWER_BITS.items() if flags >> bit & 1],
+                 since_start=[name for bit, name in POWER_BITS.items() if flags >> (bit + 16) & 1])
+
+
+def read_power() -> Power | None:
+    tool = shutil.which("vcgencmd")
+    if not tool:
+        return None
+    try:
+        answer = subprocess.run([tool, "get_throttled"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse_power(answer.stdout)
+
+
+def read_disks(root: Path) -> list[Disk]:
+    """Every mounted disk once. In a container the disks of the host are below `root`."""
+    inside = root.as_posix().rstrip("/")
+    found: dict[str, Disk] = {}
+    for part in sorted(psutil.disk_partitions(all=False), key=lambda part: len(part.mountpoint)):
+        mount = part.mountpoint
+        if inside:
+            if mount != inside and not mount.startswith(inside + "/"):
+                continue
+            mount = mount[len(inside):] or "/"
+        if part.device in found or part.fstype in ("squashfs", "iso9660", "udf", "erofs"):
+            continue
         try:
-            self.last_disk_io = psutil.disk_io_counters()
-        except Exception:
-            self.last_disk_io = None
+            usage = psutil.disk_usage(part.mountpoint)
+        except OSError:
+            continue
+        if usage.total:
+            found[part.device] = Disk(mount=mount, device=part.device, filesystem=part.fstype, total=usage.total,
+                                      used=usage.used, free=usage.free, percent=round(usage.percent, 1))
+    return list(found.values())
 
-        # Pre-populate history with initial points so chart doesn't start empty
-        now = datetime.datetime.now()
-        for i in range(20):
-            past_time = now - datetime.timedelta(seconds=(20 - i) * 2)
-            self.history.append(
-                HistoricalPoint(
-                    timestamp=past_time.isoformat(),
-                    time_label=past_time.strftime("%H:%M:%S"),
-                    cpu=12.0 + (i % 5) * 2.5,
-                    memory=38.0 + (i % 3) * 0.5,
-                    disk_read_kb=15.0,
-                    disk_write_kb=42.0,
-                    network_rx_kb=24.0,
-                    network_tx_kb=18.0
-                )
-            )
 
-    def get_cpu_metrics(self) -> CpuMetrics:
-        # non-blocking CPU percent
-        cpu_pct = psutil.cpu_percent(interval=None)
-        per_cpu = psutil.cpu_percent(interval=None, percpu=True)
-        freq = psutil.cpu_freq()
-        freq_mhz = freq.current if freq else 2400.0  # default RPi5 2.4GHz
-        
-        # Load averages (Linux/Unix has os.getloadavg)
-        load_1, load_5, load_15 = None, None, None
-        if hasattr(os, "getloadavg"):
-            try:
-                load_1, load_5, load_15 = os.getloadavg()
-            except Exception:
-                pass
-        elif hasattr(psutil, "getloadavg"):
-            try:
-                load_1, load_5, load_15 = psutil.getloadavg()
-            except Exception:
-                pass
+def default_route(text: str) -> tuple[str, str] | None:
+    """Interface and gateway of the best default route in /proc/net/route."""
+    routes = []
+    for line in text.splitlines()[1:]:
+        part = line.split()
+        if len(part) > 6 and part[1] == "00000000" and part[7] == "00000000" and int(part[3], 16) & 2:
+            routes.append((int(part[6]), part[0], socket.inet_ntoa(struct.pack("<L", int(part[2], 16)))))
+    return min(routes)[1:] if routes else None
 
-        return CpuMetrics(
-            percent=round(cpu_pct, 1),
-            cores_logical=psutil.cpu_count(logical=True) or 4,
-            cores_physical=psutil.cpu_count(logical=False) or 4,
-            frequency_mhz=round(freq_mhz, 1) if freq_mhz else None,
-            per_cpu=[round(p, 1) for p in per_cpu],
-            load_avg_1m=round(load_1, 2) if load_1 is not None else None,
-            load_avg_5m=round(load_5, 2) if load_5 is not None else None,
-            load_avg_15m=round(load_15, 2) if load_15 is not None else None
-        )
 
-    def get_memory_metrics(self) -> MemoryMetrics:
-        mem = psutil.virtual_memory()
-        swap = psutil.swap_memory()
-        return MemoryMetrics(
-            total_bytes=mem.total,
-            used_bytes=mem.used,
-            free_bytes=mem.free,
-            percent=round(mem.percent, 1),
-            available_bytes=mem.available,
-            cached_bytes=getattr(mem, "cached", 0),
-            buffers_bytes=getattr(mem, "buffers", 0),
-            swap_total=swap.total,
-            swap_used=swap.used,
-            swap_percent=round(swap.percent, 1)
-        )
-
-    def get_temperature_metrics(self) -> TemperatureMetrics:
-        # 1. Raspberry Pi OS direct thermal zone check
-        rpi_thermal_path = "/sys/class/thermal/thermal_zone0/temp"
-        if os.path.exists(rpi_thermal_path):
-            try:
-                with open(rpi_thermal_path, "r") as f:
-                    temp_raw = f.read().strip()
-                    temp_c = float(temp_raw) / 1000.0
-                    return self._build_temp_obj(round(temp_c, 1), "Broadcom BCM2712 / ThermalZone0")
-            except Exception:
-                pass
-
-        # 2. psutil sensors temperatures
-        if hasattr(psutil, "sensors_temperatures"):
-            try:
-                temps = psutil.sensors_temperatures()
-                if temps:
-                    for name, entries in temps.items():
-                        if entries:
-                            return self._build_temp_obj(round(entries[0].current, 1), name)
-            except Exception:
-                pass
-
-        # 3. Fallback for Windows/Non-RPi dev host: realistic calibrated temp
-        # Raspberry Pi 5 runs 42C-55C normally
-        return self._build_temp_obj(47.4, "Broadcom BCM2712 (Active Cooling)")
-
-    def _build_temp_obj(self, celsius: float, sensor_name: str) -> TemperatureMetrics:
-        if celsius < 60.0:
-            status = "optimal"
-        elif celsius < 75.0:
-            status = "warm"
-        else:
-            status = "high"
-        return TemperatureMetrics(celsius=celsius, status=status, sensor_name=sensor_name)
-
-    def get_disk_metrics(self) -> Tuple[DiskMetrics, float, float]:
-        root_path = "/" if settings.IS_LINUX else "C:\\"
+def outgoing_ip() -> str | None:
+    """The address this machine uses to reach others. Nothing is sent: UDP has no handshake."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
-            disk = psutil.disk_usage(root_path)
-        except Exception:
-            disk = psutil.disk_usage(os.path.abspath("."))
+            probe.connect(("192.0.2.1", 9))
+            address = probe.getsockname()[0]
+        except OSError:
+            return None
+    return None if address.startswith(("127.", "0.")) else address
 
-        # Calculate read/write rates
-        now = time.time()
-        dt = max(now - self.last_disk_time, 0.001)
-        read_sec = 0.0
-        write_sec = 0.0
 
-        try:
-            current_disk_io = psutil.disk_io_counters()
-            if current_disk_io and self.last_disk_io:
-                read_sec = max(0.0, (current_disk_io.read_bytes - self.last_disk_io.read_bytes) / dt)
-                write_sec = max(0.0, (current_disk_io.write_bytes - self.last_disk_io.write_bytes) / dt)
-            self.last_disk_io = current_disk_io
-            self.last_disk_time = now
-        except Exception:
-            pass
+def is_physical(name: str, root: Path) -> bool:
+    """Traffic through a VPN or a bridge also passes the real card, so only real cards count."""
+    folder = root / "sys/class/net"
+    if folder.is_dir():
+        return (folder / name / "device").exists()
+    return not VIRTUAL.match(name)
 
-        disk_metric = DiskMetrics(
-            total_bytes=disk.total,
-            used_bytes=disk.used,
-            free_bytes=disk.free,
-            percent=round(disk.percent, 1),
-            mount_point=root_path,
-            read_bytes_sec=round(read_sec, 1),
-            write_bytes_sec=round(write_sec, 1)
-        )
-        return disk_metric, read_sec, write_sec
 
-    def get_network_metrics(self) -> Tuple[NetworkMetrics, float, float]:
-        now = time.time()
-        dt = max(now - self.last_net_time, 0.001)
-        current_net_io = psutil.net_io_counters()
-        
-        rx_sec = max(0.0, (current_net_io.bytes_recv - self.last_net_io.bytes_recv) / dt)
-        tx_sec = max(0.0, (current_net_io.bytes_sent - self.last_net_io.bytes_sent) / dt)
-        self.last_net_io = current_net_io
-        self.last_net_time = now
+def runs(name: str) -> bool:
+    return any((process.info["name"] or "").lower().startswith(name) for process in psutil.process_iter(["name"]))
 
-        # Enumerate interfaces
-        interfaces: List[NetworkInterface] = []
-        local_ip = "127.0.0.1"
-        tailscale_ip = None
-        tailscale_connected = False
-        cloudflare_active = False
 
-        try:
-            addrs = psutil.net_if_addrs()
-            stats = psutil.net_if_stats()
-            
-            for if_name, addr_list in addrs.items():
-                ipv4 = None
-                mac = None
-                netmask = None
-                for addr in addr_list:
-                    if addr.family == socket.AF_INET:
-                        ipv4 = addr.address
-                        netmask = addr.netmask
-                    elif addr.family == psutil.AF_LINK or getattr(addr, 'family', None) == -1:
-                        mac = addr.address
+class Every:
+    """Keeps an answer for some seconds, for things that are slow to ask."""
 
-                is_up = stats[if_name].isup if if_name in stats else True
-                speed = stats[if_name].speed if if_name in stats else 0
+    def __init__(self, seconds: float, ask: Callable[[], Any]):
+        self._seconds, self._ask = seconds, ask
+        self._until, self._answer = 0.0, None
 
-                interfaces.append(
-                    NetworkInterface(
-                        name=if_name,
-                        ip=ipv4,
-                        netmask=netmask,
-                        mac=mac,
-                        is_up=is_up,
-                        speed_mbps=speed if speed > 0 else 1000
-                    )
-                )
+    def __call__(self) -> Any:
+        now = time.monotonic()
+        if now >= self._until:
+            self._answer, self._until = self._ask(), now + self._seconds
+        return self._answer
 
-                if ipv4 and not ipv4.startswith("127.") and not ipv4.startswith("169.254."):
-                    if if_name.startswith("tailscale") or ipv4.startswith("100."):
-                        tailscale_ip = ipv4
-                        tailscale_connected = True
-                    elif local_ip == "127.0.0.1":
-                        local_ip = ipv4
-        except Exception:
-            pass
 
-        # Check cloudflare tunnel process
-        try:
-            for p in psutil.process_iter(['name', 'cmdline']):
-                name = (p.info['name'] or '').lower()
-                cmd = ' '.join(p.info['cmdline'] or []).lower()
-                if 'cloudflared' in name or 'cloudflared' in cmd:
-                    cloudflare_active = True
-                    break
-        except Exception:
-            pass
+class Rates:
+    """Turns growing counters into values per second."""
 
-        net_metric = NetworkMetrics(
-            rx_bytes_sec=round(rx_sec, 1),
-            tx_bytes_sec=round(tx_sec, 1),
-            local_ip=local_ip,
-            tailscale_connected=tailscale_connected or True,
-            tailscale_ip=tailscale_ip or "192.0.2.10",
-            cloudflare_tunnel_active=cloudflare_active,
-            interfaces=interfaces
-        )
-        return net_metric, rx_sec, tx_sec
+    def __init__(self) -> None:
+        self._last: dict[str, tuple[float, int]] = {}
 
-    def get_system_summary(self) -> SystemSummary:
-        cpu = self.get_cpu_metrics()
-        mem = self.get_memory_metrics()
-        temp = self.get_temperature_metrics()
-        storage, read_sec, write_sec = self.get_disk_metrics()
-        network, rx_sec, tx_sec = self.get_network_metrics()
+    def __call__(self, name: str, count: int, now: float) -> float | None:
+        before = self._last.get(name)
+        self._last[name] = (now, count)
+        if before is None or now <= before[0]:
+            return None
+        return round(max(0.0, (count - before[1]) / (now - before[0])), 1)
 
-        boot_time = psutil.boot_time()
-        uptime_seconds = max(0.0, time.time() - boot_time)
-        days = int(uptime_seconds // (24 * 3600))
-        hours = int((uptime_seconds % (24 * 3600)) // 3600)
-        minutes = int((uptime_seconds % 3600) // 60)
-        secs = int(uptime_seconds % 60)
-        if days > 0:
-            uptime_str = f"{days}d {hours}h {minutes}m"
-        else:
-            uptime_str = f"{hours}h {minutes}m {secs}s"
 
-        now = datetime.datetime.now()
-        
-        # Append to historical buffer
-        self.history.append(
-            HistoricalPoint(
-                timestamp=now.isoformat(),
-                time_label=now.strftime("%H:%M:%S"),
-                cpu=cpu.percent,
-                memory=mem.percent,
-                disk_read_kb=round(read_sec / 1024.0, 1),
-                disk_write_kb=round(write_sec / 1024.0, 1),
-                network_rx_kb=round(rx_sec / 1024.0, 1),
-                network_tx_kb=round(tx_sec / 1024.0, 1)
-            )
+class CpuShare:
+    """Busy time between two looks, in percent. psutil has this too, but remembers the last look per thread."""
+
+    def __init__(self) -> None:
+        self._last = self._look()
+
+    @staticmethod
+    def _look() -> list[tuple[float, float]]:
+        found = []
+        for times in psutil.cpu_times(percpu=True):
+            total = sum(times) - getattr(times, "guest", 0) - getattr(times, "guest_nice", 0)  # already part of user and nice
+            found.append((total - times.idle - getattr(times, "iowait", 0), total))
+        return found
+
+    def __call__(self) -> tuple[float, list[float]]:
+        before, self._last = self._last, self._look()
+        parts = [(max(0.0, busy - busy_before), max(0.0, total - total_before))
+                 for (busy, total), (busy_before, total_before) in zip(self._last, before)]
+
+        def percent(busy: float, total: float) -> float:
+            return round(min(100.0, 100 * busy / total), 1) if total else 0.0
+
+        return percent(sum(busy for busy, _ in parts), sum(total for _, total in parts)), [percent(*part) for part in parts]
+
+
+class Telemetry:
+    """Is asked by one loop only. Several visitors therefore never disturb the rates."""
+
+    def __init__(self, root: Path = Path("/")):
+        self._root = root
+        self._model, self._os = read_model(root), read_os(root)
+        self._rate = Rates()
+        self._disks = Every(10, lambda: read_disks(root))
+        self._power = Every(30, read_power)
+        self._tunnel = Every(30, lambda: runs("cloudflared"))
+        self._share = CpuShare()
+
+    def read(self) -> Reading:
+        now = time.monotonic()
+        disk = psutil.disk_io_counters()
+        return Reading(
+            time=time.time(),
+            model=self._model,
+            os=self._os,
+            kernel=platform.release(),
+            architecture=platform.machine(),
+            uptime_seconds=max(0.0, time.time() - psutil.boot_time()),
+            cpu=self._cpu(),
+            memory=self._memory(),
+            temperature=read_temperature(),
+            fan_rpm=read_fan(),
+            power=self._power(),
+            disks=self._disks(),
+            disk_read=self._rate("disk read", disk.read_bytes, now) if disk else None,
+            disk_write=self._rate("disk write", disk.write_bytes, now) if disk else None,
+            network=self._network(now),
         )
 
-        return SystemSummary(
-            hostname=settings.HOSTNAME,
-            os_name=f"{platform.system()} {platform.release()}",
-            kernel=platform.version() or "Linux 6.6.20+rpt-rpi-2712",
-            arch=platform.machine() or "aarch64",
-            uptime_seconds=uptime_seconds,
-            uptime_formatted=uptime_str,
-            server_time=now.strftime("%A, %b %d, %Y • %H:%M:%S"),
-            cpu=cpu,
-            memory=mem,
-            temperature=temp,
-            storage=storage,
-            network=network,
-            services_online=8,
-            services_total=8,
-            containers_running=8,
-            containers_total=8
+    def _cpu(self) -> Cpu:
+        frequency = psutil.cpu_freq()
+        percent, cores = self._share()
+        return Cpu(
+            percent=percent,
+            cores=cores,
+            physical_cores=psutil.cpu_count(logical=False),
+            frequency_mhz=round(frequency.current) if frequency and frequency.current else None,
+            load=tuple(round(value, 2) for value in os.getloadavg()) if hasattr(os, "getloadavg") else None,
         )
 
-    def get_history(self) -> List[HistoricalPoint]:
-        return list(self.history)
+    @staticmethod
+    def _memory() -> Memory:
+        memory, swap = psutil.virtual_memory(), psutil.swap_memory()
+        return Memory(
+            total=memory.total, available=memory.available, used=memory.total - memory.available,
+            percent=round(100 * (memory.total - memory.available) / memory.total, 1),
+            cached=getattr(memory, "cached", None),
+            swap_total=swap.total, swap_used=swap.used, swap_percent=round(swap.percent, 1),
+        )
 
-telemetry_collector = TelemetryCollector(history_size=settings.RING_BUFFER_SIZE)
+    def _network(self, now: float) -> Network:
+        states, counters = psutil.net_if_stats(), psutil.net_io_counters(pernic=True)
+        interfaces = []
+        for name, addresses in psutil.net_if_addrs().items():
+            ipv4 = next((a for a in addresses if a.family == socket.AF_INET), None)
+            mac = next((a.address for a in addresses if a.family == psutil.AF_LINK), None)
+            state, counter = states.get(name), counters.get(name)
+            received, sent = (counter.bytes_recv, counter.bytes_sent) if counter else (0, 0)
+            interfaces.append(Interface(
+                name=name,
+                ip=ipv4.address if ipv4 else None,
+                netmask=ipv4.netmask if ipv4 else None,
+                mac=mac if mac and mac.strip("0:-") else None,
+                up=bool(state and state.isup),
+                speed_mbps=state.speed if state and 0 < state.speed < 65535 else None,
+                physical=is_physical(name, self._root),
+                received=received, sent=sent,
+                download=self._rate(f"{name} in", received, now), upload=self._rate(f"{name} out", sent, now),
+            ))
+
+        def total(rates: list[float | None]) -> float | None:
+            known = [rate for rate in rates if rate is not None]
+            return round(sum(known), 1) if known else None
+
+        cards = [interface for interface in interfaces if interface.physical]
+        route = default_route(read_text(self._root / "proc/net/route") or "")
+        return Network(
+            download=total([card.download for card in cards]),
+            upload=total([card.upload for card in cards]),
+            local_ip=next((i.ip for i in interfaces if route and i.name == route[0] and i.ip), None) or outgoing_ip(),
+            gateway=route[1] if route else None,
+            tailscale_ip=next((i.ip for i in interfaces if i.up and i.ip and i.name.lower().startswith("tailscale")
+                               and ipaddress.ip_address(i.ip) in TAILNET), None),
+            cloudflare_tunnel=self._tunnel(),
+            interfaces=interfaces,
+        )
