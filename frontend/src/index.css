@@ -1,91 +1,47 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@import "@fontsource-variable/inter/wght.css";
+@import "@fontsource-variable/jetbrains-mono/wght.css";
+
+@theme {
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+
+  --color-brand-darkest: #070a12;
+  --color-brand-base: #0b0f19;
+  --color-brand-panel: #0f1526;
+  --color-brand-card: #131b31;
+  --color-brand-border: #26345a;
+
+  /* Two series at most share a chart. Both pass for colour-blind readers on the card colour. */
+  --color-series-1: #0ea5c4;
+  --color-series-2: #a855f7;
+
+  --shadow-card: 0 4px 20px -2px rgb(0 0 0 / 0.5);
+}
 
 @layer base {
-  :root {
-    --bg-darkest: #070a12;
-    --bg-base: #0b0f19;
-    --bg-panel: #0f1526;
-    --bg-card: #131b31;
-    --border-subtle: #1e2942;
-    --border-accent: rgba(6, 182, 212, 0.3);
+  html {
+    color-scheme: dark;
+    scrollbar-color: #334155 #0b0f19;
   }
-
   body {
-    background-color: var(--bg-darkest);
-    color: #e2e8f0;
+    @apply min-h-screen bg-brand-darkest font-sans text-slate-100 antialiased;
     overflow-y: scroll;
   }
-
-  /* Custom sleek scrollbars */
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-  ::-webkit-scrollbar-track {
-    background: #090d17;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: #1e2942;
-    border-radius: 9999px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: #334155;
+  button:not(:disabled), summary { cursor: pointer; }
+  :focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 2px;
   }
 }
 
 @layer components {
-  .panel-glass {
-    background-color: rgba(15, 21, 38, 0.75);
-    backdrop-filter: blur(12px);
-    border: 1px solid rgba(30, 41, 66, 0.8);
-    box-shadow: 0 4px 24px -2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  }
-
-  .panel-glass-hover {
-    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-  }
-  .panel-glass-hover:hover {
-    border-color: rgba(6, 182, 212, 0.35);
-    box-shadow: 0 8px 30px -4px rgba(0, 0, 0, 0.6), 0 0 15px -3px rgba(6, 182, 212, 0.15);
-  }
-
-  .card-metric {
-    background: linear-gradient(145deg, rgba(19, 27, 49, 0.9) 0%, rgba(13, 18, 33, 0.85) 100%);
-    border: 1px solid rgba(30, 41, 66, 0.85);
-    box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  }
-
-  .text-glow-cyan {
-    text-shadow: 0 0 12px rgba(0, 242, 254, 0.5);
-  }
-
-  .text-glow-emerald {
-    text-shadow: 0 0 12px rgba(16, 185, 129, 0.5);
-  }
-
-  .text-glow-purple {
-    text-shadow: 0 0 12px rgba(168, 85, 247, 0.5);
-  }
+  .card { @apply rounded-2xl border border-brand-border bg-brand-card shadow-card; }
+  .field { @apply rounded-lg border border-brand-border bg-brand-base px-3 py-2 text-sm text-slate-100 placeholder:text-slate-400; }
+  .th { @apply px-4 py-3 text-left text-xs font-semibold text-slate-400; }
+  .td { @apply px-4 py-3 text-sm text-slate-300; }
 }
 
-/* Subtle pulse dot */
-@keyframes pulse-ring {
-  0% {
-    transform: scale(0.9);
-    opacity: 0.8;
-  }
-  50% {
-    transform: scale(1.3);
-    opacity: 0.2;
-  }
-  100% {
-    transform: scale(0.9);
-    opacity: 0.8;
-  }
-}
-
-.animate-pulse-ring {
-  animation: pulse-ring 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation: none !important; transition: none !important; }
 }

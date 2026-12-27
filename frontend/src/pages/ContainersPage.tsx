@@ -1,212 +1,108 @@
-import React, { useState } from 'react';
-import {
-  Box,
-  Play,
-  Square,
-  RotateCw,
-  Search,
-  ShieldAlert,
-  Cpu,
-  Layers,
-  Key,
-} from 'lucide-react';
-import { ContainerItem } from '../types/telemetry';
-import { StatusDot } from '../components/common/StatusDot';
-import { triggerContainerAction } from '../services/api';
+import { Box, Play, RotateCw, ScrollText, Square, X } from 'lucide-react';
+import { useState } from 'react';
+import { KeyGate } from '../components/common/KeyGate.tsx';
+import { Badge, Button, Empty, Notice, PageTitle, Panel } from '../components/common/ui.tsx';
+import { api } from '../lib/api.ts';
+import { bytes, NONE } from '../lib/format.ts';
+import { explain, useLoad } from '../lib/hooks.ts';
+import { useKey } from '../lib/key.tsx';
+import type { Container } from '../lib/types.ts';
 
-interface ContainersPageProps {
-  containers: ContainerItem[];
-  onRefresh: () => void;
+type Action = 'start' | 'stop' | 'restart';
+const TONES: Record<string, 'good' | 'warn' | 'plain'> = { running: 'good', restarting: 'warn', paused: 'warn', dead: 'warn' };
+
+function Logs({ container, onClose }: { container: Container; onClose: () => void }) {
+  const { data, error, busy, reload } = useLoad(() => api.containerLogs(container.id), [container.id]);
+  return (
+    <Panel title={`Log of ${container.name}`} about="The last 200 lines" flush
+      side={<span className="flex gap-2"><Button icon={RotateCw} spin={busy} onClick={reload}>Refresh</Button><Button icon={X} onClick={onClose}>Close</Button></span>}>
+      {error ? <div className="p-5"><Notice kind="bad">{error}</Notice></div>
+        : <pre className="max-h-96 overflow-auto bg-brand-darkest p-5 font-mono text-xs leading-relaxed wrap-break-word whitespace-pre-wrap" tabIndex={0}>{data === null ? 'Loading …' : data || 'This container has not written anything.'}</pre>}
+    </Panel>
+  );
 }
 
-export const ContainersPage: React.FC<ContainersPageProps> = ({ containers, onRefresh }) => {
-  const [search, setSearch] = useState('');
-  const [apiKey, setApiKey] = useState('change-me');
-  const [loadingAction, setLoadingAction] = useState<string | null>(null);
-  const [actionMessage, setActionMessage] = useState<{ text: string; isError: boolean } | null>(null);
+export function ContainersPage() {
+  const { open } = useKey();
+  const { data, error, reload } = useLoad(api.containers, [], 5);
+  const [sure, setSure] = useState<{ container: Container; action: Action } | null>(null);
+  const [logs, setLogs] = useState<Container | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ kind: 'good' | 'bad'; text: string } | null>(null);
 
-  const filtered = containers.filter(
-    (c) =>
-      c.name.toLowerCase().includes(search.toLowerCase()) ||
-      c.image.toLowerCase().includes(search.toLowerCase())
-  );
-
-  const handleAction = async (containerId: string, action: 'start' | 'stop' | 'restart') => {
-    if (!apiKey) {
-      setActionMessage({ text: 'API Key is required to control containers.', isError: true });
-      return;
-    }
-
-    setLoadingAction(`${containerId}-${action}`);
-    setActionMessage(null);
-
+  const withKey = (action: () => void) => (open ? action() : setAsking(true));
+  const act = async (container: Container, action: Action) => {
+    setSure(null);
+    setBusy(true);
+    setResult(null);
+    let outcome: typeof result;
     try {
-      const res = await triggerContainerAction(containerId, action, apiKey);
-      setActionMessage({ text: res.message || `Action ${action} succeeded`, isError: false });
-      onRefresh();
-    } catch (err: any) {
-      setActionMessage({ text: err?.message || `Failed to perform ${action}`, isError: true });
-    } finally {
-      setLoadingAction(null);
+      outcome = { kind: 'good', text: `${(await api.containerAction(container.id, action)).message}.` };
+    } catch (problem) {
+      outcome = { kind: 'bad', text: explain(problem) };
     }
+    await reload();
+    setResult(outcome);
+    setBusy(false);
   };
 
+  const containers = data?.containers ?? [], running = containers.filter((container) => container.state === 'running');
+  const uncounted = running.length > 0 && running.every((container) => container.memory_used === null);
   return (
     <div className="space-y-6">
-      {/* Title */}
-      <div className="rounded-2xl p-6 bg-brand-card/90 border border-brand-border flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 flex items-center justify-center">
-            <Box className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="text-xl font-bold text-slate-100">Docker Container Management</h2>
-            <p className="text-xs text-slate-400">
-              Isolated workloads, memory quotas, exposed bindings, and authenticated lifecycle control
-            </p>
-          </div>
-        </div>
+      <PageTitle icon={Box} title="Containers" about={data?.available ? `${running.length} of ${containers.length} are running` : 'What runs in Docker'} />
+      {asking && !open && <KeyGate what="This">{null}</KeyGate>}
+      {error && <Notice kind="bad">{error}</Notice>}
+      {data && !data.available && <Notice kind="warn">{data.problem}</Notice>}
+      {result && <Notice kind={result.kind}>{result.text}</Notice>}
+      {sure && (
+        <Notice kind="warn">
+          <p className="mb-3">{sure.action === 'stop' ? 'Stop' : 'Restart'} {sure.container.name}? Whoever is using it now is interrupted.</p>
+          <span className="flex gap-2"><Button look="danger" onClick={() => act(sure.container, sure.action)}>{sure.action === 'stop' ? 'Stop' : 'Restart'}</Button><Button onClick={() => setSure(null)}>Cancel</Button></span>
+        </Notice>
+      )}
+      {logs && open && <Logs key={logs.id} container={logs} onClose={() => setLogs(null)} />}
 
-        {/* Security / API Key Input */}
-        <div className="flex items-center gap-2 bg-brand-darkest/90 px-3 py-1.5 rounded-xl border border-brand-border text-xs">
-          <Key className="w-4 h-4 text-cyan-400" />
-          <span className="text-slate-400 font-medium">Auth Key:</span>
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Admin API Key"
-            className="bg-transparent border-none text-slate-200 text-xs font-mono focus:outline-none w-36"
-          />
-        </div>
-      </div>
-
-      {/* Action feedback alert */}
-      {actionMessage && (
-        <div
-          className={`p-3.5 rounded-xl border text-xs font-mono flex items-center gap-2 ${
-            actionMessage.isError
-              ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
-              : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-          }`}
-        >
-          <ShieldAlert className="w-4 h-4 shrink-0" />
-          <span>{actionMessage.text}</span>
+      {data?.available && (
+        <div className="card overflow-hidden">
+          <ul className="divide-y divide-brand-border">
+            {containers.map((container) => {
+              const up = container.state === 'running';
+              return (
+                <li key={container.id} className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 px-5 py-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)_minmax(0,2fr)_7rem]">
+                  <div className="min-w-0"><h2 className="font-semibold wrap-break-word">{container.name}</h2><div className="text-xs wrap-break-word text-slate-400">{container.image}</div></div>
+                  <div className="col-span-2 flex flex-wrap items-center gap-x-3 gap-y-1 md:col-span-1 md:block">
+                    <Badge tone={TONES[container.state] ?? 'plain'}>{container.state}</Badge>
+                    <div className="text-xs text-slate-400 md:mt-1">{container.status}</div>
+                  </div>
+                  <div className="col-span-2 text-sm text-slate-300 tabular-nums md:col-span-1">
+                    {up && <div>Processor {container.cpu_percent === null ? NONE : `${container.cpu_percent.toFixed(1)} %`}{container.memory_used !== null && ` · ${bytes(container.memory_used)}`}</div>}
+                    <div className="text-xs text-slate-400">{container.ports.length ? `Port ${container.ports.join(', ')}` : 'No ports'}</div>
+                  </div>
+                  <div className="col-start-2 row-start-1 flex justify-end gap-1 md:col-start-4">
+                    {[
+                      { name: 'Log of', icon: ScrollText, show: true, run: () => setLogs(container) },
+                      { name: 'Restart', icon: RotateCw, show: up, run: () => setSure({ container, action: 'restart' }) },
+                      { name: 'Stop', icon: Square, show: up, run: () => setSure({ container, action: 'stop' }) },
+                      { name: 'Start', icon: Play, show: !up, run: () => void act(container, 'start') },
+                    ].filter((one) => one.show).map(({ name, icon: Icon, run }) => (
+                      <button key={name} type="button" disabled={busy} onClick={() => withKey(run)} aria-label={`${name} ${container.name}`} title={name.replace(' of', '')}
+                        className="rounded-lg p-2 text-slate-300 hover:bg-slate-800 hover:text-cyan-300 disabled:opacity-50"><Icon className="size-4" /></button>
+                    ))}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {!containers.length && <Empty>Docker is running, but there are no containers.</Empty>}
         </div>
       )}
-
-      {/* Search Input */}
-      <div className="relative">
-        <Search className="w-4 h-4 absolute left-3 top-3 text-slate-500" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter containers by name or image..."
-          className="w-full pl-9 pr-4 py-2 rounded-xl bg-slate-900/80 border border-brand-border text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500/50"
-        />
-      </div>
-
-      {/* Containers Table / Cards */}
-      <div className="rounded-2xl border border-brand-border bg-brand-card/90 overflow-hidden shadow-card">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-brand-darkest/80 text-slate-400 font-semibold uppercase tracking-wider text-[10px] border-b border-brand-border">
-              <tr>
-                <th className="py-3 px-4">Container</th>
-                <th className="py-3 px-4">Image</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4">CPU / RAM</th>
-                <th className="py-3 px-4">Ports</th>
-                <th className="py-3 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60 font-mono">
-              {filtered.map((c) => {
-                const isRunning = c.state === 'running';
-                return (
-                  <tr key={c.id} className="hover:bg-slate-800/30 transition-colors">
-                    <td className="py-3 px-4">
-                      <div className="font-bold text-slate-100 font-sans">{c.name}</div>
-                      <div className="text-[10px] text-slate-500">{c.id.substring(0, 12)}</div>
-                    </td>
-                    <td className="py-3 px-4 text-slate-300 text-[11px] truncate max-w-[200px]">
-                      {c.image}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-1.5">
-                        <StatusDot status={isRunning ? 'running' : 'stopped'} size="sm" />
-                        <span
-                          className={`text-[11px] font-semibold ${
-                            isRunning ? 'text-emerald-400' : 'text-slate-400'
-                          }`}
-                        >
-                          {c.status}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-slate-300 text-[11px]">
-                      <div>{c.cpu_percent !== null ? `${c.cpu_percent}% CPU` : '0.4% CPU'}</div>
-                      <div className="text-slate-500 text-[10px]">
-                        {c.memory_usage_mb ? `${c.memory_usage_mb} MB` : '64 MB'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="flex flex-wrap gap-1">
-                        {c.ports.length > 0 ? (
-                          c.ports.map((p, idx) => (
-                            <span
-                              key={idx}
-                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/60 text-[10px] text-slate-300"
-                            >
-                              {p}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-slate-500 text-[10px]">None</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        {isRunning ? (
-                          <>
-                            <button
-                              onClick={() => handleAction(c.id, 'restart')}
-                              disabled={loadingAction === `${c.id}-restart`}
-                              title="Restart Container"
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-400 hover:text-cyan-200 border border-slate-700/60 transition-colors disabled:opacity-50"
-                            >
-                              <RotateCw className={`w-3.5 h-3.5 ${loadingAction === `${c.id}-restart` ? 'animate-spin' : ''}`} />
-                            </button>
-                            <button
-                              onClick={() => handleAction(c.id, 'stop')}
-                              disabled={loadingAction === `${c.id}-stop`}
-                              title="Stop Container"
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-400 hover:text-rose-200 border border-slate-700/60 transition-colors disabled:opacity-50"
-                            >
-                              <Square className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            onClick={() => handleAction(c.id, 'start')}
-                            disabled={loadingAction === `${c.id}-start`}
-                            title="Start Container"
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 hover:text-emerald-200 border border-slate-700/60 transition-colors disabled:opacity-50"
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {uncounted && (
+        <Notice>
+          This system does not count the memory of containers. On Raspberry Pi OS, add <code className="font-mono">cgroup_enable=memory</code> to the end of the line in <code className="font-mono">/boot/firmware/cmdline.txt</code> and restart.
+        </Notice>
+      )}
     </div>
   );
-};
+}
