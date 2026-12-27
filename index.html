@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VNAV Pi Server by Vaishnav Balpande</title>
+<meta name="description" content="A dashboard for a Raspberry Pi. It shows how the Pi is doing, which services and containers run, and what is on its disks.">
+<link rel="canonical" href="https://nodenexus.github.io/VNAV-Pi-Server/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="VNAV Pi Server by Vaishnav Balpande">
+<meta property="og:description" content="A dashboard for a Raspberry Pi. It shows how the Pi is doing, which services and containers run, and what is on its disks.">
+<meta property="og:url" content="https://nodenexus.github.io/VNAV-Pi-Server/">
+<meta property="og:image" content="https://nodenexus.github.io/VNAV-Pi-Server/preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..600&amp;family=Google+Sans+Code:wght@400&amp;display=swap">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="top wrap">
+<a class="me" href="https://projectsbyvaish.onrender.com"><img src="favicon.svg" alt="" width="34" height="34"><span>Vaishnav Balpande</span></a>
+<nav aria-label="Main"><a class="pill" href="../NodeNexus/">All projects</a><a class="pill dark" href="https://github.com/NodeNexus/VNAV-Pi-Server">GitHub</a></nav>
+</header>
+<main id="main">
+<div class="hero wrap"><h1>VNAV Pi Server</h1><p class="lead">A dashboard for a Raspberry Pi. It shows how the Pi is doing, which services and containers run, and what is on its disks.</p><div class="actions"><a class="pill dark" href="https://github.com/NodeNexus/VNAV-Pi-Server">See the code</a><a class="pill" href="#build">Run it yourself</a></div></div>
+<section class="wrap demo-app" id="demo" aria-label="Demo"><div class="frame-bar"><p>The real page with a pretend Raspberry Pi behind it. The values are made up, and you may press every button.</p><a class="pill" href="app/index.html">Open full screen</a></div><iframe class="app-frame" src="app/index.html" title="VNAV Pi Server" loading="lazy"></iframe></section>
+<section class="wrap" aria-label="Pictures"><div class="shots"><figure><img src="shots/containers.png" alt="The page Containers: six containers with their load, memory and ports, and buttons to stop and restart them" width="1600" height="800" loading="lazy"><figcaption>The containers of a made-up home server.</figcaption></figure></div></section>
+<section class="part wrap">
+<div class="side"><h2>What it does</h2></div>
+<div><ul class="lines"><li>Shows processor, memory, temperature and storage, with charts for 15 minutes, 1 hour and 24 hours.</li><li>Watches whether your programs answer, and how fast. On the first start it finds 14 well-known ones by itself, for example Home Assistant, Pi-hole, Jellyfin and Grafana.</li><li>Lists the Docker containers with load, memory, ports and log, and starts, stops or restarts them.</li><li>Keeps a list of what changed: a service that stopped answering, a container that ended, a Pi that got too hot.</li><li>Tells you when the power supply is or was too weak.</li><li>Lets you look into one folder that you choose, and run 19 commands that only look and change nothing.</li></ul></div>
+</section>
+<section class="wrap" style="padding-top:96px" aria-label="More pictures"><div class="shots"><figure><img src="shots/phone.png" alt="The dashboard on a phone: overview, containers and events" width="1250" height="840" loading="lazy"><figcaption>The same pages on a phone.</figcaption></figure></div></section>
+<section class="part wrap" id="build">
+<div class="side"><h2>Run it</h2></div>
+<div><ol class="steps"><li><div>You need a Raspberry Pi with Raspberry Pi OS 12 (Bookworm) or newer. Debian and Ubuntu work too, also on a PC.</div></li><li><div><p>Run these two lines on it:</p>
+<pre tabindex="0"><code>curl -fsSL https://github.com/NodeNexus/VNAV-Pi-Server/releases/latest/download/vnav-pi-server.tar.gz | tar xz
+sudo vnav-pi-server/install.sh</code></pre>
+</div></li><li><div>At the end, the installer tells you the address of the dashboard and the admin key. The same two lines bring it up to date later.</div></li></ol></div>
+</section>
+<section class="part wrap">
+<div class="side"><h2>Who may do what</h2></div>
+<div><div class="text"><p>Everyone who can reach the page sees values, services and the names of containers. Files, commands, logs, the buttons for containers and all settings need the <strong>admin key</strong>. The browser tab forgets the key when you close it.</p>
+<p>The dashboard runs under its own account, which cannot log in, can write to its own folder and nowhere else, and cannot gain more rights. Commands come from a fixed list, so there is no way to send others.</p></div></div>
+</section>
+<section class="part wrap">
+<div class="side"><h2>What the installer puts on the Pi</h2></div>
+<div><div class="panel"><table class="data" role="table"><thead><tr role="row"><th scope="col" role="columnheader">Place</th><th scope="col" role="columnheader">What it is</th></tr></thead><tbody><tr role="row"><td role="cell"><code>/opt/vnav-pi-server</code></td><td role="cell">the program and its Python packages</td></tr><tr role="row"><td role="cell"><code>/etc/vnav-pi-server.env</code></td><td role="cell">settings and admin key, readable for root only</td></tr><tr role="row"><td role="cell"><code>/var/lib/vnav-pi-server</code></td><td role="cell">your list of services and how often to measure</td></tr><tr role="row"><td role="cell">service <code>vnav-pi-server</code></td><td role="cell">starts the dashboard with the Pi</td></tr><tr role="row"><td role="cell">account <code>vnavpi</code></td><td role="cell">runs the service</td></tr></tbody></table></div></div>
+</section>
+<section class="part wrap">
+<div class="side"><h2>Settings</h2></div>
+<div><div class="panel"><table class="data" role="table"><thead><tr role="row"><th scope="col" role="columnheader">Setting</th><th scope="col" role="columnheader">Default</th><th scope="col" role="columnheader">What it does</th></tr></thead><tbody><tr role="row"><td role="cell"><code>ADMIN_API_KEY</code></td><td role="cell">made by the installer</td><td role="cell">At least 16 characters. Without it, everything that needs the key is locked.</td></tr><tr role="row"><td role="cell"><code>HOST</code></td><td role="cell">0.0.0.0</td><td role="cell">With <code>127.0.0.1</code> only the Pi itself can open the page.</td></tr><tr role="row"><td role="cell"><code>PORT</code></td><td role="cell">3050</td><td role="cell"></td></tr><tr role="row"><td role="cell"><code>HOMELAB_HOSTNAME</code></td><td role="cell">name of the machine</td><td role="cell">The name at the top of the page.</td></tr><tr role="row"><td role="cell"><code>ALLOWED_ROOT_PATH</code></td><td role="cell">none</td><td role="cell">The folder for the page Files.</td></tr></tbody></table></div></div>
+</section>
+<section class="part wrap">
+<div class="side"><h2>Good to know</h2></div>
+<div><ul class="lines"><li>Do not open its port to the internet. It has no accounts and no HTTPS of its own. From outside, use <a href="https://tailscale.com">Tailscale</a> or a proxy that asks for a login.</li><li>A program that may use Docker could take over the whole Pi. If you do not need the containers, install it with <code>--no-docker</code>.</li><li>The history is in memory only. It starts again with the dashboard, and the SD card is spared.</li><li>It is tested with the 64-bit system. Nobody has tried the 32-bit one yet.</li></ul></div>
+</section>
+<section class="part wrap">
+<div class="side"><h2>Tested</h2></div>
+<div><div class="text"><p>For every change, GitHub installs the dashboard for real: on x64 and ARM, on Ubuntu and on Debian 12 and 13, as a service and as a container. A script then compares what the page shows with the machine. All 14 programs it finds by itself were started once to see that it does. On a Raspberry Pi 4 it uses about 1 % of one core and 52 MB of memory.</p></div><pre tabindex="0"><code>cd backend &amp;&amp; pip install -r requirements-dev.txt &amp;&amp; python -m pytest</code></pre></div>
+</section>
+</main>
+<footer class="end wrap">
+<a class="next" href="../SSCODAA/"><span>Next project</span><b>Smart shopping cart</b></a>
+<p class="base"><a href="https://projectsbyvaish.onrender.com">Portfolio</a><a href="../NodeNexus/">All projects</a><a href="https://github.com/NodeNexus">GitHub</a></p>
+</footer>
+<script>if (new URLSearchParams(location.search).has('shot')) document.documentElement.classList.add('shot');</script>
+
+</body>
+</html>
