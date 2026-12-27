@@ -280,8 +280,10 @@ class Telemetry:
             known = [rate for rate in rates if rate is not None]
             return round(sum(known), 1) if known else None
 
-        cards = [interface for interface in interfaces if interface.physical]
         route = default_route(read_text(self._root / "proc/net/route") or "")
+        cards = [interface for interface in interfaces if interface.physical]
+        if not cards and route:  # inside an LXC container the way out is a virtual card
+            cards = [interface for interface in interfaces if interface.name == route[0]]
         return Network(
             download=total([card.download for card in cards]),
             upload=total([card.upload for card in cards]),

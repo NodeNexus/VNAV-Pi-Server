@@ -1,121 +1,132 @@
-# vnavhomelab — Raspberry Pi 5 Real-Time Control Center
+# VNAV Pi Server
 
-A production-grade, self-hosted Raspberry Pi monitoring and management dashboard designed with a cinematic dark-mode interface, real-time hardware telemetry streaming via WebSockets, and secure homelab service controls.
+A dashboard for a Raspberry Pi. It shows how the Pi is doing now and how it did over the last day, which services and
+containers are running, and what is on its disks. One small program on the Pi, one web page for every screen at home.
 
----
+**[Try it in your browser](https://nodenexus.github.io/VNAV-Pi-Server/)**, with made-up values and without a Raspberry Pi.
 
-## 📸 System Architecture & Overview
+[![The overview: processor, memory, temperature and storage, with their history below](docs/overview.png)](https://nodenexus.github.io/VNAV-Pi-Server/)
 
-```
-                      ┌───────────────────────────────────────────────┐
-                      │              vnavhomelab Web UI               │
-                      │   React 18 + Vite + Tailwind + Lucide React    │
-                      └───────────────────────┬───────────────────────┘
-                                              │ (HTTP & WebSocket /ws)
-                                              ▼
-                      ┌───────────────────────────────────────────────┐
-                      │         FastAPI Real-Time Telemetry           │
-                      │          Uvicorn Daemon (Port 8000)           │
-                      └───────┬───────────────┬───────────────┬───────┘
-                              │               │               │
-                              ▼               ▼               ▼
-                 ┌──────────────────┐ ┌───────────────┐ ┌────────────────┐
-                 │  Hardware Sensor │ │ Docker Socket │ │ Homelab Mesh   │
-                 │ psutil / thermal │ │ (Read-only ro)│ │ Tailscale / CF │
-                 └──────────────────┘ └───────────────┘ └────────────────┘
-```
+## Install
 
----
+You need a Raspberry Pi with Raspberry Pi OS 12 (Bookworm) or newer. Debian and Ubuntu work too, also on a PC.
 
-## ✨ Features Implemented
-
-### 1. Application Shell & Visual Aesthetics
-- **Cinematic Dark Theme**: Near-black (`#070a12`, `#0b0f19`) and deep navy background layers with subtle blue-grey borders (`#1e2942`) and selective glassmorphism.
-- **Accents**: Neon Cyan (`#00f2fe`), Emerald Green (`#10b981`), Purple (`#a855f7`), Blue (`#3b82f6`), and Coral (`#f43f5e`).
-- **Sidebar**: Fixed desktop navigation with live online/offline indicator, Raspberry Pi 5 hardware specifications, and live memory meter.
-- **Cinematic Dusk Banner**: High-resolution dusk mountain backdrop, live system uptime badge, local IP badge, Tailscale status badge, and second-by-second live clock.
-
-### 2. Live Metric Cards & Sparklines
-- **CPU Utilization**: Live percentage, Cortex-A76 quad-core frequency (2.4 GHz), load average, and mini SVG sparkline.
-- **RAM Allocation**: Live memory percentage, used/total capacity, and smooth purple sparkline.
-- **SoC Temperature**: Real-time Broadcom BCM2712 thermal readings in Celsius, color-coded status badges (`OPTIMAL`, `WARM`, `HIGH`), and emerald sparkline.
-- **NVMe Storage**: Mounted root filesystem capacity and read/write throughput rates.
-
-### 3. Interactive Charts & Real-time Panels
-- **System Usage Area Chart**: Multi-series area chart plotting CPU %, RAM %, and Disk I/O with interactive series toggles and time-range filters (15m, 1h, 24h).
-- **Network Traffic Panel**: Calculated RX download and TX upload throughput counters with dynamic unit scaling (Kbps, Mbps, MB/s) and interface details.
-- **Homelab Services Grid**: Status probes and response latency (ms) for Portainer, Grafana, Node-RED, Uptime Kuma, Prometheus, PostgreSQL, MinIO, and Redis.
-- **Recent Events Panel**: Monospace audit event log with severity pills and source classification.
-
-### 4. Dedicated Functional Sub-pages
-- **System Telemetry**: Per-core Cortex-A76 allocation, 1m/5m/15m load averages, physical RAM distribution, swap status, and thermal fan curves.
-- **Services Directory**: Searchable microservice catalog with category filtering and inline URL configuration.
-- **Containers Management**: Docker container catalog with image versions, uptime, CPU/memory usage, and authenticated `start`, `stop`, and `restart` actions.
-- **Block Storage**: Partition mount points (`/`, `/boot/firmware`, `/mnt/storage`), filesystem formats (ext4, vfat), and I/O rates.
-- **Logs Explorer**: Full-screen log viewer with severity filtering (`ALL`, `INFO`, `WARN`, `ERROR`), source filtering, keyword search, and text export.
-- **Network Interfaces**: IPv4 configuration, MAC addresses, link speeds, Tailscale status, and Cloudflare Tunnel detection.
-- **Diagnostic Terminal**: Whitelisted safe diagnostic command shell (`uname -a`, `vcgencmd measure_temp`, `uptime`, `df -h`, `free -h`, `docker ps`, `ip -br a`) protected by bearer token.
-- **Secured File Browser**: Path-traversal protected directory explorer constrained to permitted homelab boundaries with safe file preview.
-- **Settings**: Dynamic telemetry sampling interval adjustments (0.5s–5.0s), simulation mode toggles, and token configuration.
-
----
-
-## 🚀 Local Development & Testing (Step 1)
-
-### Prerequisites
-- Node.js 18+ (tested with v24.18)
-- Python 3.10+ (tested with v3.13)
-- Windows / Linux / macOS
-
-### 1. Start Backend (Terminal 1)
-```powershell
-cd backend
-python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-### 2. Start Frontend (Terminal 2)
-```powershell
-cd frontend
-npm install
-npm run dev -- --host 127.0.0.1 --port 3000
-```
-Open your browser at `http://localhost:3000`.
-
----
-
-## 🔒 Security Architecture
-
-1. **Authentication**: State-changing endpoints (`/api/containers/{id}/action`, `/api/terminal/run`) require `x-api-key` or JSON body token matching `ADMIN_API_KEY`.
-2. **Path Traversal Protection**: File manager operations are strictly validated using `os.path.commonpath` against `ALLOWED_ROOT_PATH`.
-3. **Command Sanitization**: Terminal operations forbid shell metacharacters (`;`, `&`, `|`, `>`) and enforce a whitelist of non-destructive diagnostic utilities.
-4. **Read-Only Docker Socket**: Host Docker engine integration mounts `/var/run/docker.sock` in read-only mode (`:ro`) exclusively inside the backend container.
-5. **No Secret Leakage**: Database passwords, MinIO access keys, and Cloudflare tokens are never retrieved or stored by the dashboard.
-
----
-
-## 🍓 Raspberry Pi 5 Production Deployment (Step 2 Preview)
-
-> **Important**: As instructed, do not execute these steps until ready to begin Step 2.
-
-### Docker Compose Architecture
-The `deploy/docker-compose.yml` file is configured with non-conflicting ports:
-- **Dashboard Web UI**: Port `3050` (maps to internal Nginx:80)
-- **Backend API**: Port `8000` (internal bridge network)
-- **Hardware Telemetry**: Read-only mounts for `/sys/class/thermal` and `/proc`.
-
-### Running on Raspberry Pi 5
 ```bash
-# 1. Transfer dashboard repository to Raspberry Pi 5
-cd ~/vnavhomelab-dashboard/deploy
+curl -fsSL https://github.com/NodeNexus/VNAV-Pi-Server/releases/latest/download/vnav-pi-server.tar.gz | tar xz
+sudo vnav-pi-server/install.sh
+```
 
-# 2. Configure environment
-cp ../.env.example ../.env
+At the end it tells you the address of the dashboard and the admin key. The same two lines bring an installed dashboard
+up to date. Your settings, the key and your list of services stay.
 
-# 3. Launch Docker Compose stack
+| Option | |
+|---|---|
+| `--port 3051` | another port than 3050 |
+| `--no-docker` | the dashboard may not see or touch containers |
+| `--docker` | it may again |
+
+**What the installer puts on your Pi**
+
+| Place | What it is |
+|---|---|
+| `/opt/vnav-pi-server` | the program and its Python packages |
+| `/etc/vnav-pi-server.env` | settings and admin key, readable for root only |
+| `/var/lib/vnav-pi-server` | your list of services and how often to measure |
+| service `vnav-pi-server` | starts the dashboard with the Pi |
+| account `vnavpi` | runs the service and cannot log in; member of the groups `video`, `systemd-journal` and, if there is Docker, `docker` |
+
+To remove it: `sudo /opt/vnav-pi-server/uninstall.sh`. With `--purge` the settings and the list go too.
+
+<details>
+<summary><b>With Docker instead</b></summary>
+
+```bash
+git clone https://github.com/NodeNexus/VNAV-Pi-Server.git && cd VNAV-Pi-Server
+cp .env.example .env        # put a key of at least 16 characters into it
 docker compose up -d --build
 ```
-The dashboard will be accessible at:
-- Local LAN: `http://vnavhomelab.local:3050`
-- Tailscale: `http://100.x.y.z:3050`
-- Existing Cloudflare Tunnel (optional public hostname routing via zero-trust dashboard to `http://localhost:3050`).
+
+From inside a container, the dashboard cannot ask about the power supply, and 10 of the 19 commands are missing.
+Everything else is the same.
+</details>
+
+<details>
+<summary><b>If version 1 is running</b></summary>
+
+Version 1 was two containers. Take them away first, they use the same port:
+`sudo docker rm -f vnavhomelab-frontend vnavhomelab-backend`. Version 1 had an admin key that everybody could read in
+its code. Version 2 has none until the installer, or you, choose one.
+</details>
+
+## What you see
+
+| Page | |
+|---|---|
+| **Overview** | processor, memory, temperature and storage, with charts for 15 minutes, 1 hour and 24 hours |
+| **System** | every core, load, clock speed, fan, swap, and whether the power supply is or was too weak |
+| **Services** | whether your programs answer, and how fast. On the first start it finds 14 well-known ones by itself, for example Home Assistant, Pi-hole, Jellyfin, Grafana and Node-RED. You can add any other with an address and a port |
+| **Containers** | load, memory, ports and log of each Docker container, with start, stop and restart |
+| **Storage** | every disk with its free space |
+| **Network** | addresses, router, traffic of each card, Tailscale and Cloudflare Tunnel |
+| **Events** | what changed: a service that stopped answering, a container that ended, a Pi that got too hot |
+| **Commands** | 19 commands that only look, such as `df -h`, `journalctl` or `vcgencmd measure_temp` |
+| **Files** | one folder that you choose, to look at and to download from |
+
+<img src="docs/phone.png" width="640" alt="The same dashboard on a phone: overview, containers and events">
+
+It shows only what it has measured. If a machine does not tell a value, the page says so and shows no number instead.
+
+## Who may do what
+
+Everyone who can reach the port sees values, services and the names of containers. These need the **admin key**: files,
+commands, logs, the buttons for containers and all settings. The browser tab forgets the key when you close it.
+
+* **Do not open the port to the internet.** The dashboard has no accounts and no HTTPS of its own. From outside, use
+  [Tailscale](https://tailscale.com) or a proxy that asks for a login.
+* **Docker is a powerful right.** Technically, a program that may use Docker could take over the whole Pi. The dashboard
+  only lists, starts, stops and restarts. If you do not need that, install it with `--no-docker`.
+* The service can write to its own folder and nowhere else, and it cannot gain more rights.
+* Commands come from a fixed list. There is no way to send your own.
+
+## Settings
+
+In `/etc/vnav-pi-server.env`. After a change: `sudo systemctl restart vnav-pi-server`.
+
+| Name | Default | |
+|---|---|---|
+| `ADMIN_API_KEY` | none | at least 16 characters. Without it, everything that needs the key is locked |
+| `HOST` | `0.0.0.0` | with `127.0.0.1` only the Pi itself can open the page |
+| `PORT` | `3050` | |
+| `HOMELAB_HOSTNAME` | name of the machine | the name at the top of the page |
+| `ALLOWED_ROOT_PATH` | none | the folder for the page Files |
+
+The account `vnavpi` has to be allowed to read that folder. For one below `/home/pi`:
+
+```bash
+sudo apt install acl
+sudo setfacl -m u:vnavpi:x /home/pi && sudo setfacl -R -m u:vnavpi:rX,d:u:vnavpi:rX /home/pi/shared
+```
+
+## Good to know
+
+* The history is in memory only. It starts again with the dashboard, and the SD card is spared.
+* Raspberry Pi OS does not count the memory of containers by default. To see it, add `cgroup_enable=memory` to the line
+  in `/boot/firmware/cmdline.txt` and restart the Pi.
+* On a Raspberry Pi 4 the dashboard uses about 1 % of one core and 52 MB of memory.
+* It is tested with the 64-bit system. Nobody has tried the 32-bit one yet.
+
+## Change it
+
+The backend is Python with FastAPI, the page is React with TypeScript.
+
+```bash
+cd backend && pip install -r requirements-dev.txt && python -m app     # http://localhost:3050
+cd frontend && npm install && npm run dev                              # http://localhost:3000, takes its values from there
+```
+
+`python -m pytest` runs the tests of the backend, `npm test` those of the page, and `npm run demo` builds the page with
+made-up values. For every change GitHub also installs the dashboard for real: on x64 and ARM, on Ubuntu and on Debian 12
+and 13, as a service and as a container. [check.py](deploy/check.py) then compares what it shows with the machine.
+
+[MIT](LICENSE). The mountain picture was made with Google AI. Raspberry Pi is a trademark of Raspberry Pi Ltd; this
+project is not connected with them.

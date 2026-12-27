@@ -1,0 +1,63 @@
+# The dashboard recognises 14 programs by their answer. This starts all of them for real and looks whether that is true.
+name: Known programs
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - backend/app/services/health_checker.py
+      - .github/workflows/programs.yml
+
+permissions:
+  contents: read
+
+jobs:
+  recognise:
+    name: All 14 are recognised
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: Start them
+        run: |
+          start() { docker run --detach --quiet --name "$1" "${@:2}" >/dev/null && echo "$1"; }
+          start portainer -p 9000:9000 portainer/portainer-ce:latest &
+          start grafana -p 3000:3000 grafana/grafana:latest &
+          start prometheus -p 9090:9090 prom/prometheus:latest &
+          start uptime-kuma -p 3002:3001 louislam/uptime-kuma:latest &
+          start node-red -p 1880:1880 nodered/node-red:latest &
+          start home-assistant -p 8123:8123 ghcr.io/home-assistant/home-assistant:stable &
+          start mosquitto -p 1883:1883 eclipse-mosquitto:latest mosquitto -c /mosquitto-no-auth.conf &
+          start pi-hole -p 8080:80 pihole/pihole:latest &
+          start nginx-proxy-manager -p 81:81 -v npm-data:/data -v npm-certificates:/etc/letsencrypt jc21/nginx-proxy-manager:latest &
+          start jellyfin -p 8096:8096 jellyfin/jellyfin:latest &
+          start gitea -p 3001:3000 gitea/gitea:latest &
+          start minio -p 9001:9001 cgr.dev/chainguard/minio:latest server /data --console-address :9001 & # MinIO itself publishes no images any more
+          start postgresql -p 5432:5432 -e POSTGRES_PASSWORD=test postgres:alpine &
+          start redis -p 6379:6379 redis:alpine &
+          wait
+          docker ps --all --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+      - name: Look
+        run: |
+          python - <<'END'
+          import time
+          from app.services.health_checker import KNOWN, discover
+          wanted, end = {known.id for known in KNOWN}, time.monotonic() + 240
+          while True:
+              found = {entry.id: entry.port for entry in discover()}
+              if set(found) >= wanted or time.monotonic() > end:
+                  break
+              time.sleep(5)
+          for name in sorted(wanted):
+              print(f"{name:20} {'port ' + str(found[name]) if name in found else 'NOT RECOGNISED'}")
+          assert set(found) == wanted
+          END
+      - if: failure()
+        run: for name in $(docker ps --all --format '{{.Names}}'); do echo "=== $name"; docker logs --tail 15 "$name" 2>&1; done

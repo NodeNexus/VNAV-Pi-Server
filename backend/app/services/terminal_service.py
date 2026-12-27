@@ -54,6 +54,8 @@ def run(command: Command) -> dict:
         done = subprocess.run(command.line, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT,
                               env={**without_key, "LC_ALL": "C.UTF-8", "COLUMNS": "160", "SYSTEMD_COLORS": "0"})
         output, errors, code = done.stdout, done.stderr, done.returncode
+        if code == 0:  # "Failed to query hardware serial, ignoring: Access denied" is nothing to show in red
+            errors = b"\n".join(line for line in errors.splitlines() if b", ignoring: " not in line)
     except FileNotFoundError:
         output, errors, code = b"", f"{command.line[0]} is not installed on this machine.".encode(), 127
     except subprocess.TimeoutExpired as late:

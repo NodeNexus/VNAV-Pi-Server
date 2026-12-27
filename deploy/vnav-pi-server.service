@@ -1,0 +1,43 @@
+[Unit]
+Description=VNAV Pi Server, the dashboard of this machine
+Documentation=https://github.com/NodeNexus/VNAV-Pi-Server
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+User=vnavpi
+WorkingDirectory=/opt/vnav-pi-server
+Environment=WEB_DIR=/opt/vnav-pi-server/web DATA_DIR=/var/lib/vnav-pi-server PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/vnav-pi-server.env
+ExecStart=/opt/vnav-pi-server/venv/bin/python -m app
+StateDirectory=vnav-pi-server
+StateDirectoryMode=0750
+UMask=0027
+Restart=on-failure
+RestartSec=5
+# A wrong setting: the reason is in the journal, and another try would not help.
+RestartPreventExitStatus=78
+
+# The dashboard only looks. It can write to /var/lib/vnav-pi-server and nowhere else.
+# Not used on purpose: PrivateDevices (vcgencmd needs /dev/vcio_gencmd) and ProtectProc (the list of processes).
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

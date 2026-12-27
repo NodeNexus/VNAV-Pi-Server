@@ -129,8 +129,9 @@ def test_disks_from_inside_a_container(monkeypatch):
     assert [d.mount for d in read_disks(Path("/host"))] == ["/", "/boot/firmware"]
 
 
-def test_a_vpn_is_not_counted_twice(tmp_path, monkeypatch):
-    for card in ("eth0/device", "tailscale0", "docker0", "lo"):
+@pytest.mark.parametrize("real", [True, False], ids=["a machine with a card", "an LXC container"])
+def test_a_vpn_is_not_counted_twice(tmp_path, monkeypatch, real):
+    for card in ("eth0/device" if real else "eth0", "tailscale0", "docker0", "lo"):
         (tmp_path / "sys/class/net" / card).mkdir(parents=True)
     write(tmp_path, "proc/net/route", ROUTES)
     address = lambda ip: [Thing(family=telemetry.socket.AF_INET, address=ip, netmask="255.255.255.0"), Thing(family=psutil.AF_LINK, address="00:00:00:00:00:00", netmask=None)]
@@ -144,7 +145,7 @@ def test_a_vpn_is_not_counted_twice(tmp_path, monkeypatch):
     found = reader._network(next(clock))
     assert (found.download, found.upload) == (500.0, 0.0)
     assert (found.local_ip, found.gateway, found.tailscale_ip) == ("192.168.1.20", "192.168.1.254", "100.100.1.2")
-    assert [(i.name, i.physical, i.speed_mbps, i.mac) for i in found.interfaces if i.name in ("eth0", "docker0")] == [("eth0", True, 1000, None), ("docker0", False, None, None)]
+    assert [(i.name, i.physical, i.speed_mbps, i.mac) for i in found.interfaces if i.name in ("eth0", "docker0")] == [("eth0", real, 1000, None), ("docker0", False, None, None)]
 
 
 def test_an_address_that_only_looks_like_tailscale(monkeypatch, tmp_path):

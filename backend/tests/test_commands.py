@@ -24,6 +24,12 @@ def test_run():
     assert (found["output"], found["errors"], found["exit_code"]) == ("out", "err", 3)
 
 
+def test_what_a_program_ignores_itself_is_not_an_error():
+    code = "import sys; print('Failed to query it, ignoring: Access denied\\nreal', file=sys.stderr); sys.exit({})"
+    assert run(python(code.format(0)))["errors"] == "real"
+    assert run(python(code.format(1)))["errors"].startswith("Failed to query it, ignoring")
+
+
 def test_commands_do_not_get_the_key(monkeypatch):
     monkeypatch.setenv("ADMIN_API_KEY", "a-key-that-stays-here")
     monkeypatch.setenv("SOMETHING_ELSE", "is passed on")
